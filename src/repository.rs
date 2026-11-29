@@ -107,6 +107,14 @@ pub trait ConductorRepository: Send + Sync {
     async fn count_improvement_cycles(&self) -> anyhow::Result<usize>;
     async fn insert_conductor_event(&self, event: &ConductorEvent) -> anyhow::Result<()>;
     async fn list_conductor_events(&self, limit: usize) -> anyhow::Result<Vec<ConductorEvent>>;
+    /// Newest events of the given types only. Safety loops use this so that
+    /// unrelated high-volume events cannot push their own audit history out
+    /// of the query window.
+    async fn list_conductor_events_by_types(
+        &self,
+        event_types: &[&str],
+        limit: usize,
+    ) -> anyhow::Result<Vec<ConductorEvent>>;
     async fn upsert_maintenance_observation(
         &self,
         observation: &MaintenanceObservation,

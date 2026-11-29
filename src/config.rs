@@ -343,6 +343,9 @@ pub struct HostRecoveryConfig {
     pub max_actions_per_cycle: usize,
     pub max_actions_per_target_24h: usize,
     pub max_actions_global_per_hour: usize,
+    /// Connect timeout for each host-bound TCP probe declared through
+    /// `service_ports` or `dependency_ports`.
+    pub port_probe_timeout_seconds: u64,
     /// Device IDs must be explicit; inventory discovery alone never grants
     /// permission to operate a physical controller.
     pub targets: Vec<HostRecoveryTargetConfig>,
@@ -367,9 +370,23 @@ pub struct HostRecoveryTargetConfig {
     pub action: String,
     /// Exact Continuum service label -> Conductor service_key mapping.
     pub service_map: BTreeMap<String, String>,
+    /// Exact Continuum service label -> TCP ports of a host-native service
+    /// that has no Conductor service snapshot (for example slurmd or a native
+    /// model server). The ports are probed only on this exact device's own
+    /// Continuum inventory addresses, so the evidence is bound to the host.
+    /// The service counts as unavailable only when no address accepts a
+    /// connection on any listed port. Every registered service label must be
+    /// covered by exactly one of `service_map` and `service_ports`.
+    pub service_ports: BTreeMap<String, Vec<u16>>,
     /// Exact dependency device_id -> Conductor service_keys used to prove it
     /// healthy. Empty dependency lists require the explicit flag below.
     pub dependency_map: BTreeMap<String, Vec<String>>,
+    /// Exact dependency device_id -> TCP ports probed on that dependency's
+    /// own Continuum inventory addresses (for example a switch management
+    /// plane). The dependency is healthy only when a connection succeeds.
+    /// Every declared dependency must be covered by exactly one of
+    /// `dependency_map` and `dependency_ports`.
+    pub dependency_ports: BTreeMap<String, Vec<u16>>,
     pub allow_empty_dependencies: bool,
 }
 
@@ -439,7 +456,9 @@ impl Default for HostRecoveryTargetConfig {
             device_id: String::new(),
             action: "warm_restart".to_string(),
             service_map: BTreeMap::new(),
+            service_ports: BTreeMap::new(),
             dependency_map: BTreeMap::new(),
+            dependency_ports: BTreeMap::new(),
             allow_empty_dependencies: false,
         }
     }
@@ -779,6 +798,7 @@ impl Default for HostRecoveryConfig {
             max_actions_per_cycle: 1,
             max_actions_per_target_24h: 1,
             max_actions_global_per_hour: 1,
+            port_probe_timeout_seconds: 3,
             targets: Vec::new(),
         }
     }
@@ -1115,6 +1135,8 @@ impl ConductorConfig {
             self.host_recovery.max_actions_per_target_24h.clamp(1, 1);
         self.host_recovery.max_actions_global_per_hour =
             self.host_recovery.max_actions_global_per_hour.clamp(1, 2);
+        self.host_recovery.port_probe_timeout_seconds =
+            self.host_recovery.port_probe_timeout_seconds.clamp(1, 10);
         if self.host_recovery.targets.len() > 64 {
             return Err(anyhow!(
                 "host_recovery.targets may contain at most 64 devices"
@@ -1149,6 +1171,37 @@ impl ConductorConfig {
             {
                 return Err(anyhow!(
                     "host_recovery service mappings must contain valid service identifiers"
+                ));
+            }
+            if target
+                .service_ports
+                .keys()
+                .any(|label| target.service_map.contains_key(label))
+                || target
+                    .dependency_ports
+                    .keys()
+                    .any(|id| target.dependency_map.contains_key(id))
+            {
+                return Err(anyhow!(
+                    "host_recovery evidence must map each service or dependency exactly once"
+                ));
+            }
+            if target
+                .service_ports
+                .keys()
+                .any(|label| label.trim().is_empty() || label.len() > 256)
+                || target
+                    .dependency_ports
+                    .keys()
+                    .any(|id| !valid_device_identifier(id))
+                || target
+                    .service_ports
+                    .values()
+                    .chain(target.dependency_ports.values())
+                    .any(|ports| !valid_probe_ports(ports))
+            {
+                return Err(anyhow!(
+                    "host_recovery port probes require valid labels and 1-8 unique non-zero TCP ports"
                 ));
             }
         }
@@ -1265,6 +1318,11 @@ fn valid_device_identifier(value: &str) -> bool {
         && value.chars().all(|ch| {
             ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '-' | '_' | '.' | ':')
         })
+}
+
+fn valid_probe_ports(ports: &[u16]) -> bool {
+    let unique = ports.iter().collect::<std::collections::BTreeSet<_>>();
+    !ports.is_empty() && ports.len() <= 8 && unique.len() == ports.len() && !ports.contains(&0)
 }
 
 fn valid_prometheus_label_name(value: &str) -> bool {
@@ -1425,5 +1483,60 @@ mod recovery_config_tests {
         let mut duplicate_peer = ConductorConfig::default();
         duplicate_peer.maintenance.chassis[2].device_ids[1] = "qc04".to_string();
         assert!(duplicate_peer.normalize().is_err());
+    }
+
+    fn host_recovery_target_yaml(target: &str) -> Result<ConductorConfig> {
+        let mut config: ConductorConfig = serde_yaml::from_str(&format!(
+            "host_recovery:\n  enabled: true\n  targets:\n{target}"
+        ))?;
+        config.normalize()?;
+        Ok(config)
+    }
+
+    #[test]
+    fn host_recovery_port_probes_parse_from_rendered_yaml() {
+        let config = host_recovery_target_yaml(
+            r#"    - device_id: QC04
+      action: warm_restart
+      service_map: {}
+      service_ports:
+        Slurm node: [6818]
+        aarnn-node: [50051]
+        native llama.cpp/Ollama: [11434, 18080]
+      dependency_map: {}
+      dependency_ports:
+        swrack: [80]
+      allow_empty_dependencies: false
+"#,
+        )
+        .expect("valid port-probe target");
+        let target = &config.host_recovery.targets[0];
+        assert_eq!(target.device_id, "qc04");
+        assert_eq!(
+            target.service_ports.get("native llama.cpp/Ollama"),
+            Some(&vec![11434, 18080])
+        );
+        assert_eq!(target.dependency_ports.get("swrack"), Some(&vec![80]));
+        assert_eq!(config.host_recovery.port_probe_timeout_seconds, 3);
+    }
+
+    #[test]
+    fn host_recovery_port_probes_fail_closed_on_ambiguous_or_invalid_entries() {
+        for target in [
+            // The same label may not be proven by two different sources.
+            "    - device_id: qc04\n      service_map: {\"Slurm node\": tracey}\n      service_ports: {\"Slurm node\": [6818]}\n",
+            "    - device_id: qc04\n      dependency_map: {swrack: [continuum]}\n      dependency_ports: {swrack: [80]}\n",
+            "    - device_id: qc04\n      service_ports: {\"Slurm node\": []}\n",
+            "    - device_id: qc04\n      service_ports: {\"Slurm node\": [0]}\n",
+            "    - device_id: qc04\n      service_ports: {\"Slurm node\": [6818, 6818]}\n",
+            "    - device_id: qc04\n      service_ports: {\"\": [6818]}\n",
+            "    - device_id: qc04\n      dependency_ports: {SwRack: [80]}\n",
+            "    - device_id: qc04\n      service_ports: {\"Slurm node\": [1, 2, 3, 4, 5, 6, 7, 8, 9]}\n",
+        ] {
+            assert!(
+                host_recovery_target_yaml(target).is_err(),
+                "accepted invalid target: {target}"
+            );
+        }
     }
 }

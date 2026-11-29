@@ -1036,6 +1036,28 @@ impl ConductorRepository for PostgresRepository {
         rows.into_iter().map(map_conductor_event).collect()
     }
 
+    async fn list_conductor_events_by_types(
+        &self,
+        event_types: &[&str],
+        limit: usize,
+    ) -> Result<Vec<ConductorEvent>> {
+        if limit == 0 || event_types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let types = event_types
+            .iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>();
+        let rows = sqlx::query(
+            "SELECT * FROM conductor_events WHERE event_type = ANY($1) ORDER BY created_at DESC LIMIT $2",
+        )
+        .bind(types)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(map_conductor_event).collect()
+    }
+
     async fn upsert_maintenance_observation(
         &self,
         observation: &MaintenanceObservation,
