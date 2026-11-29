@@ -902,7 +902,11 @@ fn collect_services(
                         "tracey_host_agent",
                     )
                 });
-                let vars = relevant_global_vars(global_vars, "tracey");
+                // Role defaults first, then group_vars/host_vars on top, which is
+                // Ansible's precedence. Without the defaults, values such as
+                // `tracey_repo_url` set only in the role were never discovered.
+                let mut vars = role_defaults.get(role).cloned().unwrap_or_default();
+                overlay_map(&mut vars, &relevant_global_vars(global_vars, "tracey"));
                 entry.absorb(&playbook.file_name, &playbook.hosts, &vars, &imported);
                 continue;
             }
@@ -2971,6 +2975,76 @@ mod business_discovery_tests {
                 .playbooks
                 .len(),
             2
+        );
+    }
+}
+
+#[cfg(test)]
+mod tracey_discovery_tests {
+    use super::*;
+
+    fn tracey_playbook() -> Vec<PlaybookDocument> {
+        vec![PlaybookDocument {
+            file_name: "tracey_site.yml".into(),
+            hosts: vec!["tracey".into()],
+            roles: vec!["tracey_host_agent".into()],
+            vars: Map::new(),
+            import_playbook: None,
+        }]
+    }
+
+    fn tracey_service(
+        defaults: &BTreeMap<String, Map<String, Value>>,
+        globals: &BTreeMap<String, Value>,
+    ) -> ServiceSnapshot {
+        collect_services(
+            &ConductorConfig::default(),
+            &tracey_playbook(),
+            defaults,
+            globals,
+            &InventoryIndex::default(),
+            &[],
+        )
+        .into_iter()
+        .find(|service| service.service_key == "tracey")
+        .expect("tracey service")
+    }
+
+    #[test]
+    fn tracey_repo_url_is_read_from_role_defaults() {
+        let defaults = BTreeMap::from([(
+            "tracey_host_agent".to_string(),
+            serde_json::from_value(json!({
+                "tracey_repo_url": "git@github.com:neuralmimicry/tracey.git",
+                "tracey_repo_branch": "main"
+            }))
+            .unwrap(),
+        )]);
+        let service = tracey_service(&defaults, &BTreeMap::new());
+        assert_eq!(
+            service.repo_url.as_deref(),
+            Some("git@github.com:neuralmimicry/tracey.git")
+        );
+        assert_eq!(service.repo_branch.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn tracey_group_vars_override_role_defaults() {
+        let defaults = BTreeMap::from([(
+            "tracey_host_agent".to_string(),
+            serde_json::from_value(json!({
+                "tracey_repo_url": "git@github.com:neuralmimicry/tracey.git"
+            }))
+            .unwrap(),
+        )]);
+        let globals = BTreeMap::from([(
+            "tracey_repo_url".to_string(),
+            json!("https://github.com/neuralmimicry/tracey.git"),
+        )]);
+        let service = tracey_service(&defaults, &globals);
+        assert_eq!(
+            service.repo_url.as_deref(),
+            Some("https://github.com/neuralmimicry/tracey.git")
         );
     }
 }
