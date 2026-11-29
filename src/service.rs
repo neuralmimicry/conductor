@@ -637,11 +637,28 @@ impl ConductorService {
 
         let inventory = continuum.device_inventory().await?;
         let dhcp = continuum.device_dhcp().await.ok();
-        let tracey = continuum.tracey_agents().await.ok();
-        let tracey_response_read_at_ms = tracey.as_ref().map(|_| now_utc().timestamp_millis());
+        let mut tracey = continuum.tracey_agents().await.ok();
+        let mut tracey_response_read_at_ms = tracey.as_ref().map(|_| now_utc().timestamp_millis());
         let trainer_status = continuum.gail_trainer_status(25).await;
-        let events = self.repository.list_conductor_events(5_000).await?;
-        let history_complete = events.len() < 5_000;
+        // Rate limits, cooldowns and episode de-duplication depend only on
+        // host-recovery action events. Reading them by type keeps unrelated
+        // high-volume events from making the safety history look incomplete.
+        let action_events = self
+            .repository
+            .list_conductor_events_by_types(
+                &HOST_RECOVERY_ACTION_EVENT_TYPES,
+                HOST_RECOVERY_HISTORY_LIMIT,
+            )
+            .await?;
+        let history_complete = action_events.len() < HOST_RECOVERY_HISTORY_LIMIT;
+        let assessment_events = self
+            .repository
+            .list_conductor_events_by_types(
+                &[HOST_RECOVERY_ASSESSED_EVENT_TYPE],
+                HOST_RECOVERY_HISTORY_LIMIT,
+            )
+            .await?;
+        let port_probe_timeout = Duration::from_secs(policy.port_probe_timeout_seconds);
         let now = now_utc();
         let now_ms = now.timestamp_millis();
         let mut actions = 0usize;
@@ -649,6 +666,15 @@ impl ConductorService {
         for target in &policy.targets {
             if actions >= policy.max_actions_per_cycle {
                 break;
+            }
+            // Live probes for earlier targets take time. Refresh the Tracey
+            // view before it can age past the 60 s action preflight bound.
+            if tracey_response_read_at_ms.is_none_or(|observed_at| {
+                now_utc().timestamp_millis().saturating_sub(observed_at)
+                    > HOST_RECOVERY_TRACEY_REFRESH_MS
+            }) {
+                tracey = continuum.tracey_agents().await.ok();
+                tracey_response_read_at_ms = tracey.as_ref().map(|_| now_utc().timestamp_millis());
             }
 
             let device = crate::host_recovery::inventory_device(&inventory, &target.device_id);
@@ -723,23 +749,14 @@ impl ConductorService {
             let dhcp_lease = dhcp
                 .as_ref()
                 .and_then(|payload| dhcp_has_device_lease(payload, &target.device_id));
-            let dhcp_fresh = dhcp.as_ref().is_some_and(|payload| {
-                continuum_data(payload)
-                    .get("inventory_stale")
-                    .and_then(Value::as_bool)
-                    == Some(false)
-                    && continuum_data(payload)
-                        .get("servers")
-                        .and_then(Value::as_object)
-                        .is_some_and(|servers| {
-                            servers.values().any(|server| {
-                                server.get("available").and_then(Value::as_bool) == Some(true)
-                                    && server.get("stale").and_then(Value::as_bool) == Some(false)
-                            })
-                        })
-            });
+            let dhcp_fresh = dhcp
+                .as_ref()
+                .is_some_and(crate::host_recovery::dhcp_evidence_fresh);
 
-            let diagnostics = if identity_verified {
+            // BMC diagnostics run four IPMI sessions against the controller.
+            // They are needed only to preflight an action, so they are read
+            // only once Tracey reports the exact host offline and stale.
+            let diagnostics = if identity_verified && host_offline {
                 continuum.controller_diagnostics(controller_id).await.ok()
             } else {
                 None
@@ -757,7 +774,14 @@ impl ConductorService {
             let mut power_faults = diagnostics
                 .as_ref()
                 .map(diagnostic_safety_faults)
-                .unwrap_or_else(|| vec!["fresh BMC diagnostics are unavailable".to_string()]);
+                .unwrap_or_else(|| {
+                    vec![if host_offline {
+                        "fresh BMC diagnostics are unavailable".to_string()
+                    } else {
+                        "BMC diagnostics are read only after Tracey reports the host offline"
+                            .to_string()
+                    }]
+                });
             if diagnostics.is_some() && !diagnostic_fresh {
                 power_faults
                     .push("BMC diagnostics are stale or identify another controller".to_string());
@@ -800,16 +824,51 @@ impl ConductorService {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
+            // Every registered label must be covered exactly once, either by a
+            // Conductor service snapshot or by a host-bound port probe.
             let map_exact = !registered_services.is_empty()
-                && registered_services
-                    .iter()
-                    .all(|name| target.service_map.contains_key(name))
-                && target.service_map.len() == registered_services.len();
+                && registered_services.iter().all(|name| {
+                    target.service_map.contains_key(name) || target.service_ports.contains_key(name)
+                })
+                && target.service_map.len() + target.service_ports.len()
+                    == registered_services.len();
+            let target_addresses =
+                device.and_then(crate::host_recovery::inventory_device_addresses);
             let mut hosted_services_known = map_exact;
             let mut hosted_services_unavailable = map_exact;
             let mut hosted_observations = Vec::new();
             let mut healthy_service_keys = BTreeSet::new();
+            let mut healthy_port_services = BTreeSet::new();
             for service_name in &registered_services {
+                if let Some(ports) = target.service_ports.get(service_name) {
+                    let Some(addresses) = target_addresses.as_deref() else {
+                        hosted_services_known = false;
+                        hosted_services_unavailable = false;
+                        hosted_observations.push(json!({
+                            "service": service_name,
+                            "state": "unknown",
+                            "observed_at_unix_ms": now_utc().timestamp_millis(),
+                            "source": "conductor_host_tcp_probe",
+                            "reference": "target inventory addresses are missing or not literal local IPs",
+                        }));
+                        continue;
+                    };
+                    let probe =
+                        crate::host_recovery::probe_tcp_ports(addresses, ports, port_probe_timeout)
+                            .await;
+                    hosted_services_unavailable &= !probe.reachable;
+                    if probe.reachable {
+                        healthy_port_services.insert(service_name.clone());
+                    }
+                    hosted_observations.push(json!({
+                        "service": service_name,
+                        "state": if probe.reachable { "healthy" } else { "unavailable" },
+                        "observed_at_unix_ms": now_utc().timestamp_millis(),
+                        "source": "conductor_host_tcp_probe",
+                        "reference": probe.reference,
+                    }));
+                    continue;
+                }
                 let Some(service_key) = target.service_map.get(service_name) else {
                     hosted_services_known = false;
                     hosted_services_unavailable = false;
@@ -875,18 +934,49 @@ impl ConductorService {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            let dependency_map_exact = dependency_ids
-                .iter()
-                .all(|id| target.dependency_map.contains_key(id))
-                && target.dependency_map.len() == dependency_ids.len();
+            let dependency_entries = target.dependency_map.len() + target.dependency_ports.len();
+            let dependency_map_exact = dependency_ids.iter().all(|id| {
+                target.dependency_map.contains_key(id) || target.dependency_ports.contains_key(id)
+            }) && dependency_entries == dependency_ids.len();
+            // An empty inventory graph is accepted only when explicitly
+            // allowed and the configuration does not expect dependencies.
             let dependency_graph_complete = if dependency_ids.is_empty() {
-                target.allow_empty_dependencies
+                target.allow_empty_dependencies && dependency_entries == 0
             } else {
                 dependency_map_exact
             };
             let mut dependencies_healthy = dependency_graph_complete;
             let mut dependency_observations = Vec::new();
             for dependency_id in &dependency_ids {
+                if let Some(ports) = target.dependency_ports.get(dependency_id) {
+                    let addresses =
+                        crate::host_recovery::unique_inventory_device(&inventory, dependency_id)
+                            .and_then(crate::host_recovery::inventory_device_addresses);
+                    let probe = match addresses.as_deref() {
+                        Some(addresses) => Some(
+                            crate::host_recovery::probe_tcp_ports(
+                                addresses,
+                                ports,
+                                port_probe_timeout,
+                            )
+                            .await,
+                        ),
+                        None => None,
+                    };
+                    let healthy = probe.as_ref().is_some_and(|probe| probe.reachable);
+                    dependencies_healthy &= healthy;
+                    dependency_observations.push(json!({
+                        "dependency_id": dependency_id,
+                        "state": if healthy { "healthy" } else { "unhealthy" },
+                        "observed_at_unix_ms": now_utc().timestamp_millis(),
+                        "source": "conductor_dependency_tcp_probe",
+                        "reference": probe.map(|probe| probe.reference).unwrap_or_else(|| {
+                            "dependency is not one inventory device with literal local addresses"
+                                .to_string()
+                        }),
+                    }));
+                    continue;
+                }
                 let Some(keys) = target.dependency_map.get(dependency_id) else {
                     dependencies_healthy = false;
                     continue;
@@ -985,7 +1075,7 @@ impl ConductorService {
                 assessment.blockers.dedup();
             }
 
-            let previous_action = events.iter().find(|event| {
+            let previous_action = action_events.iter().find(|event| {
                 matches!(
                     event.event_type.as_str(),
                     "host_recovery.action_intent" | "host_recovery.action_result"
@@ -1010,10 +1100,11 @@ impl ConductorService {
             if online {
                 let services_recovered = hosted_services_known
                     && registered_services.iter().all(|name| {
-                        target
-                            .service_map
-                            .get(name)
-                            .is_some_and(|key| healthy_service_keys.contains(key))
+                        healthy_port_services.contains(name)
+                            || target
+                                .service_map
+                                .get(name)
+                                .is_some_and(|key| healthy_service_keys.contains(key))
                     });
                 state = if services_recovered
                     && dependencies_healthy
@@ -1046,9 +1137,10 @@ impl ConductorService {
                 && actions < policy.max_actions_per_cycle
             {
                 let target_id = format!("device:{}", target.device_id);
-                let last_hour = host_recovery_action_count(&events, None, now, 3_600);
-                let target_day = host_recovery_action_count(&events, Some(&target_id), now, 86_400);
-                let cooling = events.iter().any(|event| {
+                let last_hour = host_recovery_action_count(&action_events, None, now, 3_600);
+                let target_day =
+                    host_recovery_action_count(&action_events, Some(&target_id), now, 86_400);
+                let cooling = action_events.iter().any(|event| {
                     event.event_type == "host_recovery.action_intent"
                         && event.payload.get("device_id").and_then(Value::as_str)
                             == Some(target.device_id.as_str())
@@ -1256,20 +1348,36 @@ impl ConductorService {
                     "dependency_graph_complete": dependency_graph_complete,
                     "dependencies_healthy": dependencies_healthy,
                     "monitoring_state": monitoring_state,
+                    "hosted_services": hosted_observations,
+                    "dependencies": dependency_observations,
                 },
                 "action_result": action_result,
             });
-            let fingerprint = host_recovery_fingerprint(&assessment_payload);
-            let last_recorded = events.iter().find(|event| {
-                event.event_type == "host_recovery.assessed"
-                    && event.payload.get("device_id").and_then(Value::as_str)
+            let fingerprint = host_recovery_fingerprint(
+                &crate::host_recovery::assessment_fingerprint_projection(
+                    &assessment_payload,
+                    host_offline,
+                ),
+            );
+            let last_recorded = assessment_events.iter().find(|event| {
+                event.event_type == HOST_RECOVERY_ASSESSED_EVENT_TYPE
+                    && event
+                        .payload
+                        .pointer("/assessment/device_id")
+                        .and_then(Value::as_str)
                         == Some(target.device_id.as_str())
             });
             let changed = last_recorded
                 .and_then(|event| event.payload.get("fingerprint"))
                 .and_then(Value::as_str)
                 != Some(fingerprint.as_str());
-            if changed {
+            // Re-record an unchanged assessment periodically so the status
+            // API still shows a recent observation for a steady host.
+            let record_stale = last_recorded.is_none_or(|event| {
+                now.signed_duration_since(event.created_at).num_seconds()
+                    >= HOST_RECOVERY_ASSESSMENT_REFRESH_SECONDS
+            });
+            if changed || record_stale {
                 let mut event = ConductorEvent::new(
                     "host_recovery.assessed",
                     format!(
@@ -1659,16 +1767,24 @@ impl ConductorService {
     }
 
     pub async fn host_recovery_status(&self) -> Result<Value> {
-        let events = self.repository.list_conductor_events(5_000).await?;
-        let latest = latest_host_recovery_assessments(&events);
-        let recent_actions = events
+        let assessments = self
+            .repository
+            .list_conductor_events_by_types(
+                &[HOST_RECOVERY_ASSESSED_EVENT_TYPE],
+                HOST_RECOVERY_HISTORY_LIMIT,
+            )
+            .await?;
+        let latest = latest_host_recovery_assessments(&assessments);
+        let action_events = self
+            .repository
+            .list_conductor_events_by_types(
+                &HOST_RECOVERY_ACTION_EVENT_TYPES,
+                HOST_RECOVERY_HISTORY_LIMIT,
+            )
+            .await?;
+        let history_complete = action_events.len() < HOST_RECOVERY_HISTORY_LIMIT;
+        let recent_actions = action_events
             .iter()
-            .filter(|event| {
-                matches!(
-                    event.event_type.as_str(),
-                    "host_recovery.action_intent" | "host_recovery.action_result"
-                )
-            })
             .take(100)
             .map(|event| {
                 json!({
@@ -1684,7 +1800,7 @@ impl ConductorService {
             "dry_run": self.config.host_recovery.dry_run,
             "interval_seconds": self.config.host_recovery.interval_seconds,
             "targets": self.config.host_recovery.targets.iter().map(|target| target.device_id.clone()).collect::<Vec<_>>(),
-            "history_complete": events.len() < 5_000,
+            "history_complete": history_complete,
             "hosts": latest,
             "recent_actions": recent_actions,
         }))
@@ -8084,6 +8200,17 @@ fn conductor_self_test_service(
     }
 }
 
+const HOST_RECOVERY_ACTION_EVENT_TYPES: [&str; 2] =
+    ["host_recovery.action_intent", "host_recovery.action_result"];
+const HOST_RECOVERY_ASSESSED_EVENT_TYPE: &str = "host_recovery.assessed";
+/// Action history beyond this many events is treated as incomplete, and no
+/// new physical action is scheduled until an operator reviews it.
+const HOST_RECOVERY_HISTORY_LIMIT: usize = 5_000;
+/// Refresh the Tracey view between targets well inside the 60 s bound that
+/// the action preflight enforces.
+const HOST_RECOVERY_TRACEY_REFRESH_MS: i64 = 30_000;
+const HOST_RECOVERY_ASSESSMENT_REFRESH_SECONDS: i64 = 900;
+
 fn service_is_mapped_to_host(service: &ServiceSnapshot, host: &str) -> bool {
     service
         .hosts
@@ -8252,6 +8379,314 @@ mod tests {
         assert_eq!(status["automatic_loop_enabled"], json!(false));
         assert_eq!(status["dry_run"], json!(true));
         assert_eq!(status["hosts"], json!([]));
+    }
+
+    /// One mock serves the Continuum, Prometheus and Grafana surfaces used by
+    /// the host-recovery cycle. The target qc04 is Tracey-offline for two
+    /// hours, its native service port is closed, and its switch answers.
+    async fn spawn_host_recovery_mock() -> (
+        String,
+        Arc<std::sync::Mutex<Vec<Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let actions = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let recorded = actions.clone();
+        let now_ms = || chrono::Utc::now().timestamp_millis();
+        // NMC freezes last-seen for a dead agent, so one offline episode keeps
+        // a stable identity across cycles.
+        let last_seen_ms = now_ms() - 7_200_000;
+        let app = Router::new()
+            .route(
+                "/health",
+                get(|| async {
+                    Json(json!({"success":true,"data":{"service":"nmc_server","status":"ok"}}))
+                }),
+            )
+            .route(
+                "/devices/inventory",
+                get(move || async move {
+                    Json(json!({"success":true,"data":{
+                        "revision":"inventory-r1",
+                        "dependency_graph_revision":"graph-r1",
+                        "generated_at_unix_ms": now_ms(),
+                        "max_age_ms": 86_400_000,
+                        "stale": false,
+                        "controllers":[{"id":"qc04-bmc","manages":["qc04"],"power_actions_enabled":true,"protocol":"ipmi"}],
+                        "devices":[
+                            {"id":"qc04","controller_id":"qc04-bmc","addresses":["127.0.0.1"],
+                             "services":["Slurm node"],"affected_services":["Slurm node"],"depends_on":["swrack"]},
+                            {"id":"swrack","kind":"network_switch","addresses":["127.0.0.1"],
+                             "services":[],"affected_services":[],"depends_on":[]}
+                        ]
+                    }}))
+                }),
+            )
+            .route(
+                "/devices/dhcp",
+                get(|| async {
+                    // NMC returns the DHCP servers as an array.
+                    Json(json!({"success":true,"data":{"configured":true,"inventory_stale":false,
+                        "servers":[{"id":"vega-dnsmasq","server_id":"vega-dnsmasq","available":true,"stale":false,"leases":[]}]}}))
+                }),
+            )
+            .route(
+                "/tracey/agents",
+                get(move || async move {
+                    let now = now_ms();
+                    Json(json!({"success":true,"data":{"agents":[{
+                        "agent_id":"tracey-qc04","host":"","link_state":"offline","status":"offline","stale":true,
+                        "last_query_epoch_ms": now - 5_000,"last_query_seconds_ago":5,
+                        "last_seen_epoch_ms": last_seen_ms,
+                        "last_seen_seconds_ago": (now - last_seen_ms) / 1_000
+                    }]}}))
+                }),
+            )
+            .route(
+                "/gail/status/training",
+                get(|| async {
+                    Json(json!({"success":true,"data":{"upstream_status":200,"payload":{"jobs":[]}}}))
+                }),
+            )
+            .route(
+                "/devices/controllers/diagnostics",
+                get(move || async move {
+                    Json(json!({"success":true,"data":{
+                        "controller_id":"qc04-bmc","protocol":"ipmi","inventory_stale":false,
+                        "observed_at_unix_ms": now_ms(),
+                        "chassis_status":"System Power         : on\n",
+                        "sensors":{"available":true,"output":"SYS_V3_Battery | 0.0 | Volts | cr | x\n"},
+                        "system_event_log":{"available":true,"output":""}
+                    }}))
+                }),
+            )
+            .route(
+                "/devices/controllers/actions",
+                post(move |Json(body): Json<Value>| {
+                    let recorded = recorded.clone();
+                    async move {
+                        let request_id = body["request_id"].clone();
+                        recorded.lock().expect("action log").push(body);
+                        Json(json!({"success":true,"data":{"verified":true,"request_id":request_id}}))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/status/runtimeinfo",
+                get(|| async { Json(json!({"status":"success","data":{}})) }),
+            )
+            .route(
+                "/api/v1/targets",
+                get(|| async {
+                    Json(json!({"status":"success","data":{
+                        "activeTargets":[{"labels":{"job":"node"},"health":"up"}],"droppedTargets":[]}}))
+                }),
+            )
+            .route(
+                "/api/health",
+                get(|| async { Json(json!({"database":"ok","version":"test"})) }),
+            )
+            .route("/api/datasources", get(|| async { Json(json!([])) }))
+            .route("/api/search", get(|| async { Json(json!([])) }))
+            .route(
+                "/api/alertmanager/grafana/api/v2/alerts",
+                get(|| async { Json(json!([])) }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind host recovery mock");
+        let base = format!("http://{}", listener.local_addr().expect("mock addr"));
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve host recovery mock");
+        });
+        (base, actions, handle)
+    }
+
+    fn monitoring_snapshot(service_key: &str, base: &str) -> ServiceSnapshot {
+        ServiceSnapshot {
+            service_key: service_key.to_string(),
+            display_name: service_key.to_string(),
+            kind: "tenant_service".to_string(),
+            role_name: "test".to_string(),
+            playbooks: vec![],
+            host_targets: vec![],
+            hosts: vec![],
+            namespace: None,
+            service_name: None,
+            deployment_environment: None,
+            internal_url: Some(base.to_string()),
+            public_url: None,
+            repo_path: None,
+            repo_url: None,
+            repo_branch: None,
+            health: crate::models::ServiceHealth::Healthy,
+            capabilities: vec![],
+            dependencies: vec![],
+            storage_paths: vec![],
+            raw_defaults: json!({}),
+            probe: json!({}),
+            discovered_at: now_utc(),
+            updated_at: now_utc(),
+        }
+    }
+
+    async fn host_recovery_service(
+        base: &str,
+        service_port: u16,
+        dependency_port: u16,
+    ) -> (ConductorService, Arc<MemoryRepository>) {
+        let mut config = ConductorConfig::default();
+        config.integrations.atlassian.enabled = false;
+        config.integrations.continuum.enabled = true;
+        config.integrations.continuum.base_url = Some(base.to_string());
+        config.integrations.prometheus.base_url = Some(base.to_string());
+        config.integrations.grafana.base_url = Some(base.to_string());
+        config.host_recovery.enabled = true;
+        config.host_recovery.dry_run = false;
+        config.host_recovery.port_probe_timeout_seconds = 2;
+        config.host_recovery.targets = vec![crate::config::HostRecoveryTargetConfig {
+            device_id: "qc04".to_string(),
+            action: "warm_restart".to_string(),
+            service_ports: BTreeMap::from([("Slurm node".to_string(), vec![service_port])]),
+            dependency_ports: BTreeMap::from([("swrack".to_string(), vec![dependency_port])]),
+            ..crate::config::HostRecoveryTargetConfig::default()
+        }];
+        let repository = Arc::new(MemoryRepository::new());
+        repository
+            .replace_service_snapshots(&[
+                monitoring_snapshot("grafana", base),
+                monitoring_snapshot("prometheus", base),
+            ])
+            .await
+            .expect("monitoring snapshots");
+        let service = ConductorService::new(
+            config,
+            repository.clone(),
+            build_http_client(5).expect("HTTP client"),
+        );
+        (service, repository)
+    }
+
+    async fn closed_local_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        listener.local_addr().expect("addr").port()
+    }
+
+    #[tokio::test]
+    async fn host_recovery_acts_once_for_a_dead_native_host_with_port_evidence() {
+        let switch = TcpListener::bind("127.0.0.1:0").await.expect("switch port");
+        let dependency_port = switch.local_addr().unwrap().port();
+        let service_port = closed_local_port().await;
+        let (base, actions, handle) = spawn_host_recovery_mock().await;
+        let (service, repository) =
+            host_recovery_service(&base, service_port, dependency_port).await;
+
+        // Unrelated high-volume history must not make the safety history
+        // look incomplete (it previously blocked every action).
+        for _ in 0..5_001 {
+            repository
+                .insert_conductor_event(&ConductorEvent::new(
+                    "discovery.completed",
+                    "unrelated",
+                    json!({}),
+                ))
+                .await
+                .expect("unrelated event");
+        }
+
+        let submitted = service.run_host_recovery_cycle().await.expect("cycle");
+        let status = service.host_recovery_status().await.expect("status");
+        assert_eq!(submitted, 1, "{status:#}");
+        {
+            let posted = actions.lock().expect("action log");
+            assert_eq!(posted.len(), 1);
+            let action = &posted[0];
+            assert_eq!(action["device_id"], "qc04");
+            assert_eq!(action["controller_id"], "qc04-bmc");
+            assert_eq!(action["action"], "warm_restart");
+            assert_eq!(action["expected_inventory_revision"], "inventory-r1");
+            let evidence = &action["preflight"]["host_recovery"];
+            assert_eq!(evidence["hosted_services"][0]["service"], "Slurm node");
+            assert_eq!(evidence["hosted_services"][0]["state"], "unavailable");
+            assert_eq!(
+                evidence["hosted_services"][0]["source"],
+                "conductor_host_tcp_probe"
+            );
+            assert_eq!(evidence["dependencies"][0]["dependency_id"], "swrack");
+            assert_eq!(evidence["dependencies"][0]["state"], "healthy");
+        }
+        assert_eq!(status["history_complete"], json!(true));
+        assert_eq!(status["recent_actions"].as_array().map(Vec::len), Some(2));
+        assert_eq!(
+            status["hosts"][0]["assessment"]["state"],
+            json!("action_submitted")
+        );
+
+        // The same offline episode is never replayed, and the steady blocked
+        // assessment is recorded once rather than on every cycle.
+        assert_eq!(service.run_host_recovery_cycle().await.expect("cycle"), 0);
+        assert_eq!(service.run_host_recovery_cycle().await.expect("cycle"), 0);
+        assert_eq!(actions.lock().expect("action log").len(), 1);
+        let assessed = repository
+            .list_conductor_events_by_types(&[HOST_RECOVERY_ASSESSED_EVENT_TYPE], 100)
+            .await
+            .expect("assessments");
+        assert_eq!(assessed.len(), 2, "first decision plus one blocked state");
+        drop(switch);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn host_recovery_does_not_act_while_a_host_bound_service_answers() {
+        let switch = TcpListener::bind("127.0.0.1:0").await.expect("switch port");
+        let dependency_port = switch.local_addr().unwrap().port();
+        let live_service = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("service port");
+        let service_port = live_service.local_addr().unwrap().port();
+        let (base, actions, handle) = spawn_host_recovery_mock().await;
+        let (service, _) = host_recovery_service(&base, service_port, dependency_port).await;
+
+        assert_eq!(service.run_host_recovery_cycle().await.expect("cycle"), 0);
+        assert!(actions.lock().expect("action log").is_empty());
+        let status = service.host_recovery_status().await.expect("status");
+        let assessment = &status["hosts"][0]["assessment"];
+        assert_eq!(assessment["eligible"], json!(false));
+        assert_eq!(
+            assessment["evidence"]["hosted_services_unavailable"],
+            json!(false)
+        );
+        assert!(
+            assessment["blockers"]
+                .as_array()
+                .expect("blockers")
+                .iter()
+                .any(|blocker| blocker
+                    .as_str()
+                    .is_some_and(|text| text.contains("hosted services are still healthy")))
+        );
+        drop((switch, live_service));
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn host_recovery_does_not_act_when_the_dependency_switch_is_silent() {
+        let dependency_port = closed_local_port().await;
+        let service_port = closed_local_port().await;
+        let (base, actions, handle) = spawn_host_recovery_mock().await;
+        let (service, _) = host_recovery_service(&base, service_port, dependency_port).await;
+
+        assert_eq!(service.run_host_recovery_cycle().await.expect("cycle"), 0);
+        assert!(actions.lock().expect("action log").is_empty());
+        let status = service.host_recovery_status().await.expect("status");
+        let assessment = &status["hosts"][0]["assessment"];
+        assert_eq!(assessment["evidence"]["dependencies_healthy"], json!(false));
+        assert_eq!(
+            assessment["evidence"]["dependencies"][0]["state"],
+            json!("unhealthy")
+        );
+        handle.abort();
     }
 
     #[test]

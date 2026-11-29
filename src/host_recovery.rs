@@ -1,3 +1,5 @@
+use std::net::{IpAddr, SocketAddr};
+
 use serde_json::Value;
 
 #[derive(Clone, Debug, Default)]
@@ -183,6 +185,158 @@ pub fn controller_power_actions_enabled(controller: Option<&Value>) -> bool {
         .unwrap_or(false)
 }
 
+/// Return the device only when the inventory contains exactly one record
+/// with this identifier.
+pub fn unique_inventory_device<'a>(payload: &'a Value, device_id: &str) -> Option<&'a Value> {
+    let devices = continuum_data(payload).get("devices")?.as_array()?;
+    let mut matches = devices
+        .iter()
+        .filter(|device| device.get("id").and_then(Value::as_str) == Some(device_id));
+    let device = matches.next()?;
+    matches.next().is_none().then_some(device)
+}
+
+/// Literal private or loopback addresses that Continuum registered for one
+/// exact device. Host-bound probes never resolve names, so DNS cannot
+/// redirect evidence to another machine, and a malformed, empty, oversized or
+/// public address list fails closed.
+pub fn inventory_device_addresses(device: &Value) -> Option<Vec<IpAddr>> {
+    let items = device.get("addresses")?.as_array()?;
+    if items.is_empty() || items.len() > 8 {
+        return None;
+    }
+    let mut addresses = Vec::with_capacity(items.len());
+    for item in items {
+        let address = item.as_str()?.trim().parse::<IpAddr>().ok()?;
+        let local = match address {
+            IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+            IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        };
+        if !local {
+            return None;
+        }
+        if !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+    Some(addresses)
+}
+
+#[derive(Clone, Debug)]
+pub struct PortProbeResult {
+    /// True when at least one address accepted a TCP connection on one port.
+    pub reachable: bool,
+    /// Bounded `address:port=outcome` evidence for the audit record.
+    pub reference: String,
+}
+
+/// Probe every address/port pair concurrently. A service or dependency is
+/// reachable when any pair connects; it is unreachable only when every pair
+/// was refused, timed out or failed. Multi-homed hosts therefore do not look
+/// down merely because one interface is unused.
+pub async fn probe_tcp_ports(
+    addresses: &[IpAddr],
+    ports: &[u16],
+    timeout: std::time::Duration,
+) -> PortProbeResult {
+    let attempts = addresses
+        .iter()
+        .flat_map(|address| {
+            ports
+                .iter()
+                .map(move |port| SocketAddr::new(*address, *port))
+        })
+        .map(|target| async move {
+            let outcome =
+                match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(target)).await {
+                    Ok(Ok(_)) => "connected",
+                    Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                        "refused"
+                    }
+                    Ok(Err(_)) => "failed",
+                    Err(_) => "timeout",
+                };
+            (target, outcome)
+        });
+    let outcomes = futures::future::join_all(attempts).await;
+    let reachable = outcomes.iter().any(|(_, outcome)| *outcome == "connected");
+    let mut reference = outcomes
+        .iter()
+        .map(|(target, outcome)| format!("{target}={outcome}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    if reference.is_empty() {
+        reference = "no probe targets".to_string();
+    }
+    reference.truncate(480);
+    PortProbeResult {
+        reachable,
+        reference,
+    }
+}
+
+/// The persisted assessment changes on every cycle through timestamps and
+/// ages. Fingerprint a projection without those volatile values so a steady
+/// state is recorded once instead of once per minute per target.
+pub fn assessment_fingerprint_projection(payload: &Value, host_offline: bool) -> Value {
+    // Replace each run of digits with one `#`, so "offline for 61s" and
+    // "offline for 121s" share a fingerprint.
+    fn without_digits(value: &Value) -> Value {
+        let collapse = |text: &str| {
+            let mut output = String::with_capacity(text.len());
+            for ch in text.chars() {
+                if !ch.is_ascii_digit() {
+                    output.push(ch);
+                } else if !output.ends_with('#') {
+                    output.push('#');
+                }
+            }
+            output
+        };
+        match value {
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|item| match item.as_str() {
+                        Some(text) => Value::String(collapse(text)),
+                        None => item.clone(),
+                    })
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    let mut stable = payload.clone();
+    if let Some(object) = stable.as_object_mut() {
+        object.remove("assessed_at_unix_ms");
+        // While a host is online its last-seen time advances on every poll;
+        // only the identity of an offline episode is meaningful.
+        if !host_offline {
+            object.remove("offline_last_seen_epoch_ms");
+        }
+        for key in ["blockers", "warnings"] {
+            if let Some(value) = object.get(key).map(without_digits) {
+                object.insert(key.to_string(), value);
+            }
+        }
+        if let Some(evidence) = object.get_mut("evidence").and_then(Value::as_object_mut) {
+            evidence.remove("tracey_observation_age_seconds");
+            evidence.remove("offline_age_seconds");
+            for key in ["hosted_services", "dependencies"] {
+                if let Some(items) = evidence.get_mut(key).and_then(Value::as_array_mut) {
+                    // The state is the decision input; the timestamp and the
+                    // per-connection outcome text vary between cycles.
+                    for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                        item.remove("observed_at_unix_ms");
+                        item.remove("reference");
+                    }
+                }
+            }
+        }
+    }
+    stable
+}
+
 pub fn tracey_host<'a>(payload: &'a Value, device_id: &str) -> Option<&'a Value> {
     let agents = continuum_data(payload).get("agents")?.as_array()?;
     let expected_agent = format!("tracey-{device_id}");
@@ -260,6 +414,11 @@ pub fn diagnostic_safety_faults(diagnostics: &Value) -> Vec<String> {
         != Some(true)
     {
         faults.push("BMC system event log is unavailable".to_string());
+    }
+    // A timed-out sensor read returns truncated output. Its critical-sensor
+    // list cannot be trusted as complete, so the restart gate fails closed.
+    if data.pointer("/sensors/available").and_then(Value::as_bool) != Some(true) {
+        faults.push("BMC sensor readings are unavailable or incomplete".to_string());
     }
     faults
 }
@@ -349,13 +508,37 @@ fn collect_trainer_jobs(
     }
 }
 
+/// Continuum's `/devices/dhcp` returns `servers` as an array of server
+/// records; older releases keyed the same records by server id. Accept both
+/// shapes and return `None` when neither is present.
+pub fn dhcp_servers(data: &Value) -> Option<Vec<&Value>> {
+    match data.get("servers")? {
+        Value::Object(servers) => Some(servers.values().collect()),
+        Value::Array(servers) => Some(servers.iter().filter(|item| item.is_object()).collect()),
+        _ => None,
+    }
+}
+
+/// Fresh DHCP evidence requires a current device inventory and at least one
+/// available, non-stale DHCP server observation.
+pub fn dhcp_evidence_fresh(payload: &Value) -> bool {
+    let data = continuum_data(payload);
+    data.get("inventory_stale").and_then(Value::as_bool) == Some(false)
+        && dhcp_servers(data).is_some_and(|servers| {
+            servers.iter().any(|server| {
+                server.get("available").and_then(Value::as_bool) == Some(true)
+                    && server.get("stale").and_then(Value::as_bool) == Some(false)
+            })
+        })
+}
+
 pub fn dhcp_has_device_lease(payload: &Value, device_id: &str) -> Option<bool> {
     let data = continuum_data(payload);
     if data.get("inventory_stale").and_then(Value::as_bool) != Some(false) {
         return None;
     }
-    let servers = data.get("servers")?.as_object()?;
-    let available = servers.values().any(|server| {
+    let servers = dhcp_servers(data)?;
+    let available = servers.iter().any(|server| {
         server.get("available").and_then(Value::as_bool) == Some(true)
             && server.get("stale").and_then(Value::as_bool) == Some(false)
             && server.get("leases").and_then(Value::as_array).is_some()
@@ -363,7 +546,7 @@ pub fn dhcp_has_device_lease(payload: &Value, device_id: &str) -> Option<bool> {
     if !available {
         return None;
     }
-    let has_lease = servers.values().any(|server| {
+    let has_lease = servers.iter().any(|server| {
         server
             .get("leases")
             .and_then(Value::as_array)
@@ -539,6 +722,7 @@ mod tests {
             "observed_at_unix_ms":now-500,
             "inventory_stale":false,
             "chassis_status":"System Power         : on\n",
+            "sensors":{"available":true,"output":""},
             "system_event_log":{"available":false}
         }});
         assert_eq!(diagnostic_powered(&diagnostics), Some(true));
@@ -549,6 +733,160 @@ mod tests {
         assert_eq!(
             diagnostic_safety_faults(&diagnostics),
             ["BMC system event log is unavailable"]
+        );
+    }
+
+    #[test]
+    fn truncated_bmc_sensor_reads_fail_closed() {
+        // Live qc00/qc04 diagnostics: the full SEL makes `sensor list` time
+        // out, and the partial output still names one critical sensor.
+        let diagnostics = json!({"data":{
+            "inventory_stale":false,
+            "sensors":{"available":false,"output":"SYS_V3_Battery | 0.0 | Volts | cr | x\nHSC_HDD_"},
+            "system_event_log":{"available":true}
+        }});
+        assert_eq!(
+            diagnostic_safety_faults(&diagnostics),
+            ["BMC sensor readings are unavailable or incomplete"]
+        );
+        let complete = json!({"data":{
+            "inventory_stale":false,
+            "sensors":{"available":true,"output":""},
+            "system_event_log":{"available":true}
+        }});
+        assert!(diagnostic_safety_faults(&complete).is_empty());
+    }
+
+    #[test]
+    fn accepts_the_live_array_shape_of_continuum_dhcp_servers() {
+        // Shape returned by NMC's /devices/dhcp handler (servers is a list).
+        let payload = json!({"success":true,"data":{
+            "configured":true,
+            "inventory_stale":false,
+            "servers":[{"id":"vega-dnsmasq","server_id":"vega-dnsmasq","available":true,"stale":false,"leases":[
+                {"device_id":"n1sdp","observation_fresh":true},
+                {"device_id":"qc04","observation_fresh":false},
+                {"observation_fresh":true}
+            ]}]
+        }});
+        assert!(dhcp_evidence_fresh(&payload));
+        assert_eq!(dhcp_has_device_lease(&payload, "n1sdp"), Some(true));
+        assert_eq!(dhcp_has_device_lease(&payload, "qc04"), Some(false));
+
+        let unavailable = json!({"data":{"inventory_stale":false,"servers":[
+            {"id":"vega-dnsmasq","available":false,"stale":false,"leases":[]}
+        ]}});
+        assert!(!dhcp_evidence_fresh(&unavailable));
+        assert_eq!(dhcp_has_device_lease(&unavailable, "qc04"), None);
+        assert!(!dhcp_evidence_fresh(
+            &json!({"data":{"inventory_stale":false}})
+        ));
+        assert!(!dhcp_evidence_fresh(
+            &json!({"data":{"inventory_stale":false,"servers":"vega"}})
+        ));
+    }
+
+    #[test]
+    fn inventory_addresses_must_be_literal_local_ips_of_one_device() {
+        let payload = json!({"data":{"devices":[
+            {"id":"sm00","addresses":["192.168.1.66"," 192.168.1.67","192.168.1.66"]},
+            {"id":"dup","addresses":["192.168.1.70"]},
+            {"id":"dup","addresses":["192.168.1.71"]}
+        ]}});
+        let sm00 = unique_inventory_device(&payload, "sm00").expect("unique device");
+        assert_eq!(
+            inventory_device_addresses(sm00).expect("addresses"),
+            [
+                "192.168.1.66".parse::<IpAddr>().unwrap(),
+                "192.168.1.67".parse::<IpAddr>().unwrap()
+            ]
+        );
+        assert!(unique_inventory_device(&payload, "dup").is_none());
+        assert!(unique_inventory_device(&payload, "missing").is_none());
+        for addresses in [
+            json!([]),
+            json!(["qc04.local"]),
+            json!(["8.8.8.8"]),
+            json!(["192.168.1.64", 7]),
+        ] {
+            assert!(
+                inventory_device_addresses(&json!({ "addresses": addresses })).is_none(),
+                "accepted {addresses}"
+            );
+        }
+        assert!(inventory_device_addresses(&json!({})).is_none());
+    }
+
+    #[tokio::test]
+    async fn port_probe_is_reachable_when_any_address_and_port_connects() {
+        let open = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind open port");
+        let open_port = open.local_addr().unwrap().port();
+        let closed_port = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind closed port");
+            listener.local_addr().unwrap().port()
+        };
+        let loopback = ["127.0.0.1".parse::<IpAddr>().unwrap()];
+        let timeout = std::time::Duration::from_secs(2);
+
+        let up = probe_tcp_ports(&loopback, &[closed_port, open_port], timeout).await;
+        assert!(up.reachable, "{}", up.reference);
+        assert!(
+            up.reference
+                .contains(&format!("127.0.0.1:{open_port}=connected"))
+        );
+
+        let down = probe_tcp_ports(&loopback, &[closed_port], timeout).await;
+        assert!(!down.reachable);
+        assert_eq!(down.reference, format!("127.0.0.1:{closed_port}=refused"));
+
+        let none = probe_tcp_ports(&[], &[open_port], timeout).await;
+        assert!(!none.reachable);
+    }
+
+    #[test]
+    fn assessment_fingerprint_ignores_cycle_timestamps_and_ages() {
+        let first = json!({
+            "device_id":"qc04","state":"online","assessed_at_unix_ms":1,
+            "offline_last_seen_epoch_ms":100,
+            "blockers":["host has been offline for 61s; 3600s is required"],
+            "warnings":[],
+            "evidence":{"tracey_observation_age_seconds":1,"offline_age_seconds":0,"dhcp_fresh":true,
+                "hosted_services":[{"service":"Slurm node","state":"healthy","observed_at_unix_ms":5,"reference":"192.168.1.67:6818=timeout"}],
+                "dependencies":[{"dependency_id":"swrack","state":"healthy","observed_at_unix_ms":6}]}
+        });
+        let mut next = first.clone();
+        next["evidence"]["hosted_services"][0]["observed_at_unix_ms"] = json!(60_005);
+        next["evidence"]["hosted_services"][0]["reference"] = json!("192.168.1.67:6818=failed");
+        next["evidence"]["dependencies"][0]["observed_at_unix_ms"] = json!(60_006);
+        next["assessed_at_unix_ms"] = json!(60_001);
+        next["offline_last_seen_epoch_ms"] = json!(60_100);
+        next["blockers"] = json!(["host has been offline for 121s; 3600s is required"]);
+        next["evidence"]["tracey_observation_age_seconds"] = json!(3);
+        next["evidence"]["offline_age_seconds"] = json!(60);
+        assert_eq!(
+            assessment_fingerprint_projection(&first, false),
+            assessment_fingerprint_projection(&next, false)
+        );
+        // A new offline episode and any substantive evidence change are kept.
+        assert_ne!(
+            assessment_fingerprint_projection(&first, true),
+            assessment_fingerprint_projection(&next, true)
+        );
+        let mut changed = first.clone();
+        changed["evidence"]["dhcp_fresh"] = json!(false);
+        assert_ne!(
+            assessment_fingerprint_projection(&first, false),
+            assessment_fingerprint_projection(&changed, false)
+        );
+        let mut service_down = first.clone();
+        service_down["evidence"]["hosted_services"][0]["state"] = json!("unavailable");
+        assert_ne!(
+            assessment_fingerprint_projection(&first, false),
+            assessment_fingerprint_projection(&service_down, false)
         );
     }
 

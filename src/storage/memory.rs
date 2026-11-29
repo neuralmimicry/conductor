@@ -483,6 +483,24 @@ impl ConductorRepository for MemoryRepository {
         Ok(events)
     }
 
+    async fn list_conductor_events_by_types(
+        &self,
+        event_types: &[&str],
+        limit: usize,
+    ) -> Result<Vec<ConductorEvent>> {
+        let mut events = self
+            .events
+            .read()
+            .await
+            .iter()
+            .filter(|event| event_types.contains(&event.event_type.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        events.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+        events.truncate(limit);
+        Ok(events)
+    }
+
     async fn upsert_maintenance_observation(
         &self,
         observation: &MaintenanceObservation,
