@@ -565,173 +565,247 @@ async fn upsert_catalogue_gap(
     repository.upsert_work_item(&item).await
 }
 
+/// Plan keys written by the executor after a validated run.  The planner
+/// never owns them, so they are excluded from change detection and carried
+/// across a refresh instead of being dropped.
+const EXECUTOR_OWNED_PLAN_KEYS: &[&str] = &["release_candidate", "release_candidate_origin"];
+
+/// Plan keys that hold live measurements rather than the requested change.
+/// Findings copy the latest probe values into the plan (for example Postgres
+/// utilisation or a Tracey trend headline); those values move on every
+/// discovery cycle and must not count as a changed recommendation.
+const VOLATILE_PLAN_KEYS: &[&str] = &["headline", "metrics", "sample_count"];
+
+/// Reduce a plan to the part that describes *what* should change.
+///
+/// Executor-owned and measurement keys are removed and every number is
+/// replaced with `null`, because numeric plan values are evidence snapshots
+/// (utilisation, counts, scores) and not scope.  Two plans with the same scope
+/// therefore compare equal even when their evidence drifted.
+fn recommendation_plan_scope(plan: &Value) -> Value {
+    fn strip(value: &Value, top_level: bool) -> Value {
+        match value {
+            Value::Object(entries) => Value::Object(
+                entries
+                    .iter()
+                    .filter(|(key, _)| {
+                        !(top_level
+                            && (EXECUTOR_OWNED_PLAN_KEYS.contains(&key.as_str())
+                                || VOLATILE_PLAN_KEYS.contains(&key.as_str())))
+                    })
+                    .map(|(key, value)| (key.clone(), strip(value, false)))
+                    .collect::<Map<_, _>>(),
+            ),
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|item| strip(item, false)).collect())
+            }
+            Value::Number(_) => Value::Null,
+            other => other.clone(),
+        }
+    }
+    strip(plan, true)
+}
+
+/// Apply a refreshed planner plan while keeping the executor-owned keys of
+/// the existing plan (release-candidate handoff and its origin).
+fn refreshed_plan(recommendation_plan: &Value, existing_plan: &Value) -> Value {
+    let mut plan = recommendation_plan.clone();
+    if let (Some(target), Some(existing)) = (plan.as_object_mut(), existing_plan.as_object()) {
+        for key in EXECUTOR_OWNED_PLAN_KEYS {
+            if let Some(value) = existing.get(*key) {
+                target.insert((*key).to_string(), value.clone());
+            }
+        }
+    }
+    plan
+}
+
+/// True when the recommendation asks for different work than the item holds.
+///
+/// Only the scope counts: title, target, dependencies and the plan scope (see
+/// [`recommendation_plan_scope`]).  The summary, priority and tags are
+/// descriptive, and several findings embed live measurements in them; treating
+/// those as a change reset the approval of the same work on every planning
+/// cycle and re-submitted it to Gail and Refiner.  Delivery stage, rollout
+/// strategy and validated stages are executor-owned and never compared: the
+/// recommendation always proposes `development`, while a promoted item has
+/// legitimately moved on.
+fn recommendation_changes_scope(
+    existing: &WorkItem,
+    recommendation: &ImprovementRecommendation,
+) -> bool {
+    existing.title != recommendation.title
+        || existing.target_service != recommendation.target_service
+        || existing.depends_on != recommendation.depends_on
+        || recommendation_plan_scope(&existing.plan)
+            != recommendation_plan_scope(&recommendation.plan)
+}
+
 async fn upsert_recommendation(
     repository: &dyn ConductorRepository,
     recommendation: &ImprovementRecommendation,
     planning: &crate::config::PlanningConfig,
 ) -> Result<bool> {
-    if let Some(existing) = repository
+    let Some(existing) = repository
         .find_work_item_by_dedupe_key(&recommendation.dedupe_key)
         .await?
-    {
-        if existing.admin_override {
-            return Ok(false);
-        }
-        // Scheduling may upgrade direct delivery to canary for a protected
-        // target. Keep that conservative choice when the deterministic
-        // recommendation still says direct; otherwise every planning refresh
-        // looks like a changed recommendation and clears its approval.
-        let rollout_strategy = if existing.rollout_strategy == RolloutStrategy::Canary
-            && recommendation.rollout_strategy == RolloutStrategy::Direct
-            && existing.notes.iter().any(|note| {
-                note.contains(
-                    "automatic execution upgraded protected-target rollout from direct to canary",
-                )
-            }) {
-            existing.rollout_strategy
-        } else {
-            recommendation.rollout_strategy
-        };
-        let material_change = existing.title != recommendation.title
-            || existing.summary != recommendation.summary
-            || existing.target_service != recommendation.target_service
-            || existing.delivery_stage != recommendation.delivery_stage
-            || existing.rollout_strategy != rollout_strategy
-            || existing.priority != recommendation.priority
-            || existing.tags != recommendation.tags
-            || existing.plan != recommendation.plan
-            || existing.depends_on != recommendation.depends_on;
+    else {
+        let item = WorkItem::from_new(NewWorkItem {
+            dedupe_key: Some(recommendation.dedupe_key.clone()),
+            title: recommendation.title.clone(),
+            summary: recommendation.summary.clone(),
+            target_service: recommendation.target_service.clone(),
+            delivery_stage: Some(recommendation.delivery_stage),
+            validated_stages: Vec::new(),
+            rollout_strategy: Some(recommendation.rollout_strategy),
+            status: Some(WorkStatus::Planned),
+            priority: Some(recommendation.priority),
+            progress_pct: Some(0),
+            admin_override: false,
+            execution_approved: false,
+            verification_required: Some(true),
+            tags: recommendation.tags.clone(),
+            plan: recommendation.plan.clone(),
+            depends_on: recommendation.depends_on.clone(),
+            source: Some("planner".to_string()),
+            scheduled_for: None,
+        });
+        repository.upsert_work_item(&item).await?;
+        return Ok(true);
+    };
 
-        let mut updated = existing.clone();
-        updated.title = recommendation.title.clone();
-        updated.summary = recommendation.summary.clone();
-        updated.target_service = recommendation.target_service.clone();
-        updated.delivery_stage = recommendation.delivery_stage;
-        updated.rollout_strategy = rollout_strategy;
-        updated.priority = recommendation.priority;
-        updated.tags = recommendation.tags.clone();
-        updated.plan = recommendation.plan.clone();
-        updated.depends_on = recommendation.depends_on.clone();
-        updated.updated_at = now_utc();
-        updated.notes.push(format!(
-            "{} {}",
-            now_utc().to_rfc3339(),
-            if material_change {
-                "planner refreshed recommendation"
-            } else {
-                "planner confirmed recommendation"
-            }
-        ));
-        if material_change {
-            let was_failed = updated.status == WorkStatus::Failure;
-            let had_approval = updated.execution_approved || updated.approval_metadata != json!({});
-            if had_approval {
-                updated.execution_approved = false;
-                updated.approval_metadata = json!({});
-                if matches!(
-                    updated.status,
-                    WorkStatus::Planned
-                        | WorkStatus::Scheduled
-                        | WorkStatus::OnHold
-                        | WorkStatus::Failure
-                ) {
-                    updated.status = WorkStatus::Planned;
-                }
-                updated.notes.push(format!(
-                    "{} planner reset approval because the recommended change changed",
-                    now_utc().to_rfc3339()
-                ));
-            } else if was_failed {
-                updated.status = WorkStatus::Planned;
-            }
-            if was_failed {
-                updated.finished_at = None;
-                updated.scheduled_for = None;
-                updated.progress_pct = 0;
-                updated.started_at = None;
-                updated.notes.push(format!(
-                    "{} planner reopened failed work after a material recommendation change",
-                    now_utc().to_rfc3339()
-                ));
-            }
-        } else if updated.status == WorkStatus::Failure
-            && retry_failed_recommendation(repository, &mut updated, planning).await?
-        {
-            updated.notes.push(format!(
-                "{} planner queued a bounded retry for the still-active recommendation",
-                now_utc().to_rfc3339()
-            ));
-        }
-        let queued = matches!(
-            updated.status,
-            WorkStatus::Planned | WorkStatus::Scheduled | WorkStatus::OnHold
-        );
-        repository.upsert_work_item(&updated).await?;
-        return Ok(queued);
+    if existing.admin_override {
+        return Ok(false);
+    }
+    // A running execution owns the item until it finishes.  Refreshing it now
+    // would race the executor's own state transitions; the next planning
+    // cycle sees the finished item and applies any real change then.
+    if existing.status == WorkStatus::InOperation {
+        return Ok(false);
     }
 
-    let item = WorkItem::from_new(NewWorkItem {
-        dedupe_key: Some(recommendation.dedupe_key.clone()),
-        title: recommendation.title.clone(),
-        summary: recommendation.summary.clone(),
-        target_service: recommendation.target_service.clone(),
-        delivery_stage: Some(recommendation.delivery_stage),
-        validated_stages: Vec::new(),
-        rollout_strategy: Some(recommendation.rollout_strategy),
-        status: Some(WorkStatus::Planned),
-        priority: Some(recommendation.priority),
-        progress_pct: Some(0),
-        admin_override: false,
-        execution_approved: false,
-        verification_required: Some(true),
-        tags: recommendation.tags.clone(),
-        plan: recommendation.plan.clone(),
-        depends_on: recommendation.depends_on.clone(),
-        source: Some("planner".to_string()),
-        scheduled_for: None,
-    });
-    repository.upsert_work_item(&item).await?;
-    Ok(true)
+    let mut updated = existing.clone();
+    let mut changed = false;
+    if recommendation_changes_scope(&existing, recommendation) {
+        apply_recommendation_scope_change(repository, &mut updated, recommendation, planning)
+            .await?;
+        changed = true;
+    } else if updated.status == WorkStatus::Failure {
+        match failed_item_retry_decision(repository, &updated, planning).await? {
+            RetryDecision::Allowed => {
+                reopen_failed_item(&mut updated);
+                updated.notes.push(format!(
+                    "{} planner queued a bounded retry for the still-active recommendation",
+                    now_utc().to_rfc3339()
+                ));
+                changed = true;
+            }
+            RetryDecision::CoolingDown { .. } | RetryDecision::Exhausted { .. } => {}
+        }
+    }
+    // An unchanged recommendation is not written at all.  Writing it on
+    // every cycle used to append a "confirmed" note each time (unbounded
+    // growth) and bumped the row version under concurrent writers.
+    if !changed {
+        return Ok(false);
+    }
+
+    let queued = matches!(
+        updated.status,
+        WorkStatus::Planned | WorkStatus::Scheduled | WorkStatus::OnHold
+    );
+    repository.upsert_work_item(&updated).await?;
+    Ok(queued)
 }
 
-async fn retry_failed_recommendation(
+/// Refresh an item whose recommended scope changed.
+///
+/// The approval is cleared because it covered different work.  An item that
+/// had already been validated past `development` restarts there, since the
+/// earlier validation evidence is for the old scope.  A failed item reopens
+/// only when the bounded retry policy allows it; otherwise it keeps its
+/// failure and the refreshed scope until the cooldown ends or an admin
+/// reopens it.
+async fn apply_recommendation_scope_change(
     repository: &dyn ConductorRepository,
-    item: &mut WorkItem,
+    updated: &mut WorkItem,
+    recommendation: &ImprovementRecommendation,
     planning: &crate::config::PlanningConfig,
-) -> Result<bool> {
-    let max_attempts = planning.failed_item_retry_max_attempts;
-    if max_attempts == 0 {
-        return Ok(false);
+) -> Result<()> {
+    let now = now_utc();
+    updated.title = recommendation.title.clone();
+    updated.summary = recommendation.summary.clone();
+    updated.target_service = recommendation.target_service.clone();
+    updated.priority = recommendation.priority;
+    updated.tags = recommendation.tags.clone();
+    updated.plan = refreshed_plan(&recommendation.plan, &updated.plan);
+    updated.depends_on = recommendation.depends_on.clone();
+    updated.updated_at = now;
+    updated.notes.push(format!(
+        "{} planner refreshed recommendation",
+        now.to_rfc3339()
+    ));
+
+    let had_approval = updated.execution_approved || updated.approval_metadata != json!({});
+    if had_approval {
+        updated.execution_approved = false;
+        updated.approval_metadata = json!({});
+        if matches!(
+            updated.status,
+            WorkStatus::Planned | WorkStatus::Scheduled | WorkStatus::OnHold
+        ) {
+            updated.status = WorkStatus::Planned;
+        }
+        updated.notes.push(format!(
+            "{} planner reset approval because the recommended change changed",
+            now.to_rfc3339()
+        ));
     }
 
-    let executions = repository
-        .list_work_executions_for_item(item.id, 1_000)
-        .await?;
-    let failed_executions = executions
-        .iter()
-        .filter(|execution| execution.status == ExecutionStatus::Failure)
-        .collect::<Vec<_>>();
-    if failed_executions.len() >= max_attempts {
-        return Ok(false);
+    let progressed = !updated.validated_stages.is_empty()
+        || updated.delivery_stage != recommendation.delivery_stage;
+    if progressed && !matches!(updated.status, WorkStatus::Success | WorkStatus::Aborted) {
+        updated.delivery_stage = recommendation.delivery_stage;
+        updated.rollout_strategy = recommendation.rollout_strategy;
+        updated.validated_stages.clear();
+        updated.progress_pct = 0;
+        updated.notes.push(format!(
+            "{} planner restarted delivery at {} because earlier stage validation covered the previous scope",
+            now.to_rfc3339(),
+            recommendation.delivery_stage.as_str()
+        ));
     }
 
-    let last_failure_at = failed_executions
-        .iter()
-        .map(|execution| execution.finished_at.unwrap_or(execution.updated_at))
-        .max()
-        .or(item.finished_at);
-    let Some(last_failure_at) = last_failure_at else {
-        return Ok(false);
-    };
-    let retry_backoff = chrono::Duration::seconds(
-        planning
-            .failed_item_retry_backoff_seconds
-            .min(i64::MAX as u64) as i64,
-    );
-    if now_utc().signed_duration_since(last_failure_at) < retry_backoff {
-        return Ok(false);
+    if updated.status == WorkStatus::Failure {
+        match failed_item_retry_decision(repository, updated, planning).await? {
+            RetryDecision::Allowed => {
+                reopen_failed_item(updated);
+                updated.notes.push(format!(
+                    "{} planner reopened failed work after a material recommendation change",
+                    now.to_rfc3339()
+                ));
+            }
+            RetryDecision::CoolingDown { until, failures } => {
+                updated.notes.push(format!(
+                    "{} planner kept the failed item closed after {} consecutive failure(s); a retry is allowed after {}",
+                    now.to_rfc3339(),
+                    failures,
+                    until.to_rfc3339()
+                ));
+            }
+            RetryDecision::Exhausted { failures } => {
+                updated.notes.push(format!(
+                    "{} planner kept the failed item closed: {} consecutive failure(s) reached the retry limit; an admin must reopen it",
+                    now.to_rfc3339(),
+                    failures
+                ));
+            }
+        }
     }
+    Ok(())
+}
 
+fn reopen_failed_item(item: &mut WorkItem) {
     item.status = WorkStatus::Planned;
     item.progress_pct = 0;
     item.execution_approved = false;
@@ -740,7 +814,91 @@ async fn retry_failed_recommendation(
     item.started_at = None;
     item.finished_at = None;
     item.updated_at = now_utc();
-    Ok(true)
+}
+
+/// Outcome of the bounded retry policy for a failed work item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryDecision {
+    /// The planner may reopen the item now.
+    Allowed,
+    /// The exponential backoff after the last failure has not elapsed yet.
+    CoolingDown {
+        until: chrono::DateTime<chrono::Utc>,
+        failures: usize,
+    },
+    /// The item failed `failed_item_retry_max_attempts` times in a row; only
+    /// an admin (or a later success) reopens it.
+    Exhausted { failures: usize },
+}
+
+/// Decide whether a failed item may be reopened automatically.
+///
+/// The policy counts *consecutive* failed executions (those since the last
+/// successful execution of the item).  Once that count reaches
+/// `failed_item_retry_max_attempts` the item stays failed.  Below the cap,
+/// each retry waits `failed_item_retry_backoff_seconds * 2^(failures - 1)`,
+/// capped at `failed_item_retry_max_backoff_seconds`, after the last failure.
+/// An item marked failed without any failed execution on record (for example
+/// by an admin) carries no failure evidence and is allowed immediately.
+async fn failed_item_retry_decision(
+    repository: &dyn ConductorRepository,
+    item: &WorkItem,
+    planning: &crate::config::PlanningConfig,
+) -> Result<RetryDecision> {
+    let mut executions = repository
+        .list_work_executions_for_item(item.id, 1_000)
+        .await?;
+    executions.sort_by_key(|execution| {
+        std::cmp::Reverse(execution.finished_at.unwrap_or(execution.updated_at))
+    });
+    let consecutive_failures = executions
+        .iter()
+        .filter(|execution| {
+            matches!(
+                execution.status,
+                ExecutionStatus::Failure | ExecutionStatus::Success
+            )
+        })
+        .take_while(|execution| execution.status == ExecutionStatus::Failure)
+        .collect::<Vec<_>>();
+    Ok(retry_decision(
+        consecutive_failures.len(),
+        consecutive_failures
+            .iter()
+            .map(|execution| execution.finished_at.unwrap_or(execution.updated_at))
+            .max()
+            .or(item.finished_at),
+        planning,
+        now_utc(),
+    ))
+}
+
+fn retry_decision(
+    failures: usize,
+    last_failure_at: Option<chrono::DateTime<chrono::Utc>>,
+    planning: &crate::config::PlanningConfig,
+    now: chrono::DateTime<chrono::Utc>,
+) -> RetryDecision {
+    if failures == 0 {
+        return RetryDecision::Allowed;
+    }
+    if failures >= planning.failed_item_retry_max_attempts {
+        return RetryDecision::Exhausted { failures };
+    }
+    let Some(last_failure_at) = last_failure_at else {
+        return RetryDecision::Allowed;
+    };
+    let base = planning.failed_item_retry_backoff_seconds;
+    let ceiling = planning.failed_item_retry_max_backoff_seconds.max(base);
+    let exponent = u32::try_from(failures - 1).unwrap_or(u32::MAX).min(32);
+    let backoff_seconds = base.saturating_mul(1u64 << exponent).min(ceiling);
+    let until = last_failure_at
+        + chrono::Duration::seconds(i64::try_from(backoff_seconds).unwrap_or(i64::MAX / 1_000));
+    if now < until {
+        RetryDecision::CoolingDown { until, failures }
+    } else {
+        RetryDecision::Allowed
+    }
 }
 
 fn recommendation_to_value(recommendation: &ImprovementRecommendation) -> Value {
@@ -1457,5 +1615,405 @@ mod tests {
         assert_eq!(updated.approval_metadata, item.approval_metadata);
         assert_eq!(updated.status, WorkStatus::Scheduled);
         assert_eq!(updated.rollout_strategy, RolloutStrategy::Canary);
+    }
+
+    fn pressure_recommendation(utilisation: f64, waiting: u64) -> ImprovementRecommendation {
+        ImprovementRecommendation {
+            finding_id: uuid::Uuid::nil(),
+            finding_key: "postgres_pressure".to_string(),
+            dedupe_key: "postgres:pressure".to_string(),
+            title: "Reduce shared Postgres pressure".to_string(),
+            summary: format!(
+                "Postgres reports {:.0}% connection utilisation with {} waiting session(s).",
+                utilisation * 100.0,
+                waiting
+            ),
+            target_service: Some("postgres".to_string()),
+            delivery_stage: DeliveryStage::Development,
+            rollout_strategy: RolloutStrategy::default_for_stage(DeliveryStage::Development),
+            priority: 80,
+            tags: vec!["database".to_string()],
+            plan: json!({
+                "action": "reduce_postgres_pressure",
+                "connection_utilization": utilisation,
+                "waiting_connections": waiting,
+                "headline": format!("{waiting} waiting"),
+                "finding_key": "postgres_pressure",
+            }),
+            depends_on: Vec::new(),
+        }
+    }
+
+    async fn plan_once(
+        repository: &MemoryRepository,
+        recommendation: &ImprovementRecommendation,
+    ) -> (bool, WorkItem) {
+        let queued = upsert_recommendation(
+            repository,
+            recommendation,
+            &crate::config::PlanningConfig::default(),
+        )
+        .await
+        .expect("upsert recommendation");
+        let item = repository
+            .find_work_item_by_dedupe_key(&recommendation.dedupe_key)
+            .await
+            .expect("lookup")
+            .expect("work item");
+        (queued, item)
+    }
+
+    /// Mirror the executor's successful development run with auto-advance
+    /// (`executor.rs`, verification passed branch).
+    async fn simulate_successful_stage(
+        repository: &MemoryRepository,
+        mut item: WorkItem,
+    ) -> WorkItem {
+        let stage = item.delivery_stage;
+        let mut execution = WorkExecution::new(
+            item.id,
+            item.target_service.clone(),
+            stage,
+            item.rollout_strategy,
+        );
+        execution.mark_status(ExecutionStatus::Success);
+        repository
+            .upsert_work_execution(&execution)
+            .await
+            .expect("execution");
+        item.mark_stage_validated(stage);
+        item.plan["release_candidate"] = json!({"commit": "abc123"});
+        let next = stage.next().expect("next stage");
+        item.delivery_stage = next;
+        item.rollout_strategy = RolloutStrategy::default_for_stage(next);
+        item.status = WorkStatus::Planned;
+        item.execution_approved = false;
+        item.finished_at = None;
+        item.touch_execution(execution.id, json!({}));
+        repository.upsert_work_item(&item).await.expect("advance");
+        item
+    }
+
+    async fn record_failure(
+        repository: &MemoryRepository,
+        item: &WorkItem,
+        finished_at: chrono::DateTime<chrono::Utc>,
+        status: ExecutionStatus,
+    ) {
+        let mut execution = WorkExecution::new(
+            item.id,
+            item.target_service.clone(),
+            item.delivery_stage,
+            item.rollout_strategy,
+        );
+        execution.mark_status(status);
+        execution.updated_at = finished_at;
+        execution.finished_at = Some(finished_at);
+        repository
+            .upsert_work_execution(&execution)
+            .await
+            .expect("execution");
+    }
+
+    /// CONDUCTOR-G01 regression: plan -> development succeeds and advances ->
+    /// plan again.  The item must stay at `testing` with its validated stage,
+    /// release-candidate handoff and approval history, so it is neither
+    /// re-approved nor re-executed at `development`.
+    #[tokio::test]
+    async fn planning_refresh_preserves_promoted_delivery_stage() {
+        let repository = MemoryRepository::new();
+        let recommendation = pressure_recommendation(0.81, 3);
+        let (queued, created) = plan_once(&repository, &recommendation).await;
+        assert!(queued);
+        assert_eq!(created.delivery_stage, DeliveryStage::Development);
+
+        let mut approved = created.clone();
+        approved.execution_approved = true;
+        approved.approval_metadata = json!({"verdict": "approved", "fingerprint": "dev"});
+        approved.status = WorkStatus::Scheduled;
+        repository
+            .upsert_work_item(&approved)
+            .await
+            .expect("approve");
+        let advanced = simulate_successful_stage(&repository, approved).await;
+        assert_eq!(advanced.delivery_stage, DeliveryStage::Testing);
+
+        let (queued, refreshed) = plan_once(&repository, &recommendation).await;
+        assert!(!queued, "an unchanged recommendation is not re-queued");
+        assert_eq!(refreshed.delivery_stage, DeliveryStage::Testing);
+        assert_eq!(refreshed.validated_stages, vec![DeliveryStage::Development]);
+        assert_eq!(
+            refreshed.rollout_strategy,
+            RolloutStrategy::default_for_stage(DeliveryStage::Testing)
+        );
+        assert_eq!(refreshed.status, WorkStatus::Planned);
+        assert_eq!(
+            refreshed.plan["release_candidate"],
+            json!({"commit": "abc123"})
+        );
+        assert_eq!(refreshed.approval_metadata, advanced.approval_metadata);
+        assert_eq!(
+            refreshed.notes.len(),
+            advanced.notes.len(),
+            "no write, no note growth"
+        );
+
+        // A second refresh is still a no-op.
+        let (_, again) = plan_once(&repository, &recommendation).await;
+        assert_eq!(again.delivery_stage, DeliveryStage::Testing);
+        assert_eq!(again.notes.len(), advanced.notes.len());
+    }
+
+    /// Live measurements in the summary or plan must not count as a changed
+    /// recommendation; they used to clear the approval every cycle.
+    #[tokio::test]
+    async fn drifting_evidence_does_not_reset_approval() {
+        let repository = MemoryRepository::new();
+        let (_, created) = plan_once(&repository, &pressure_recommendation(0.81, 3)).await;
+        let mut approved = created;
+        approved.execution_approved = true;
+        approved.status = WorkStatus::Scheduled;
+        approved.approval_metadata = json!({"verdict": "approved"});
+        repository
+            .upsert_work_item(&approved)
+            .await
+            .expect("approve");
+
+        let (queued, refreshed) = plan_once(&repository, &pressure_recommendation(0.93, 11)).await;
+        assert!(!queued);
+        assert!(refreshed.execution_approved);
+        assert_eq!(refreshed.status, WorkStatus::Scheduled);
+        assert_eq!(refreshed.approval_metadata, json!({"verdict": "approved"}));
+    }
+
+    /// A failed item whose evidence drifts must not be reopened on every
+    /// planning cycle: that was the tight resubmission loop to Refiner.
+    #[tokio::test]
+    async fn failed_item_with_drifting_evidence_waits_for_backoff() {
+        let repository = MemoryRepository::new();
+        let (_, created) = plan_once(&repository, &pressure_recommendation(0.81, 3)).await;
+        let mut failed = created;
+        failed.status = WorkStatus::Failure;
+        failed.finished_at = Some(now_utc() - chrono::Duration::minutes(5));
+        repository.upsert_work_item(&failed).await.expect("fail");
+        record_failure(
+            &repository,
+            &failed,
+            now_utc() - chrono::Duration::minutes(5),
+            ExecutionStatus::Failure,
+        )
+        .await;
+
+        for (utilisation, waiting) in [(0.82, 4), (0.95, 12), (0.7, 1)] {
+            let (queued, item) =
+                plan_once(&repository, &pressure_recommendation(utilisation, waiting)).await;
+            assert!(!queued);
+            assert_eq!(item.status, WorkStatus::Failure);
+        }
+    }
+
+    /// A real scope change on a failed item still honours the retry policy:
+    /// it is refreshed but stays failed while cooling down or exhausted.
+    #[tokio::test]
+    async fn scope_change_respects_failure_backoff_and_cap() {
+        for (failures, expected_note) in [
+            (1usize, "a retry is allowed after"),
+            (2, "reached the retry limit"),
+        ] {
+            let repository = MemoryRepository::new();
+            let (_, created) = plan_once(&repository, &pressure_recommendation(0.81, 3)).await;
+            let mut failed = created;
+            failed.status = WorkStatus::Failure;
+            failed.finished_at = Some(now_utc() - chrono::Duration::minutes(5));
+            repository.upsert_work_item(&failed).await.expect("fail");
+            for attempt in 0..failures {
+                record_failure(
+                    &repository,
+                    &failed,
+                    now_utc() - chrono::Duration::minutes(5 + attempt as i64),
+                    ExecutionStatus::Failure,
+                )
+                .await;
+            }
+
+            let mut changed = pressure_recommendation(0.81, 3);
+            changed.plan["action"] = json!("partition_postgres_workloads");
+            let (queued, item) = plan_once(&repository, &changed).await;
+            assert!(!queued, "{failures} failure(s)");
+            assert_eq!(item.status, WorkStatus::Failure);
+            assert_eq!(item.plan["action"], json!("partition_postgres_workloads"));
+            assert!(
+                item.notes.iter().any(|note| note.contains(expected_note)),
+                "{failures} failure(s): {:?}",
+                item.notes
+            );
+
+            // The refreshed item is now unchanged; later cycles stay quiet.
+            let notes = item.notes.len();
+            let (_, again) = plan_once(&repository, &changed).await;
+            assert_eq!(again.status, WorkStatus::Failure);
+            assert_eq!(again.notes.len(), notes);
+        }
+    }
+
+    /// A changed scope invalidates earlier stage evidence, so a promoted item
+    /// restarts at development with no validated stages.
+    #[tokio::test]
+    async fn scope_change_restarts_promoted_item_at_development() {
+        let repository = MemoryRepository::new();
+        let recommendation = pressure_recommendation(0.81, 3);
+        let (_, created) = plan_once(&repository, &recommendation).await;
+        let advanced = simulate_successful_stage(&repository, created).await;
+        assert_eq!(advanced.delivery_stage, DeliveryStage::Testing);
+
+        let mut changed = recommendation.clone();
+        changed.title = "Partition shared Postgres workloads".to_string();
+        let (queued, item) = plan_once(&repository, &changed).await;
+        assert!(queued);
+        assert_eq!(item.delivery_stage, DeliveryStage::Development);
+        assert!(item.validated_stages.is_empty());
+        assert_eq!(item.status, WorkStatus::Planned);
+        assert!(!item.execution_approved);
+        // The executor's release-candidate handoff is still carried over.
+        assert_eq!(item.plan["release_candidate"], json!({"commit": "abc123"}));
+    }
+
+    #[tokio::test]
+    async fn running_item_is_not_refreshed() {
+        let repository = MemoryRepository::new();
+        let (_, created) = plan_once(&repository, &pressure_recommendation(0.81, 3)).await;
+        let mut running = created;
+        running.status = WorkStatus::InOperation;
+        running.execution_approved = true;
+        repository.upsert_work_item(&running).await.expect("run");
+
+        let mut changed = pressure_recommendation(0.81, 3);
+        changed.title = "Something else".to_string();
+        let (queued, item) = plan_once(&repository, &changed).await;
+        assert!(!queued);
+        assert_eq!(item.title, running.title);
+        assert!(item.execution_approved);
+        assert_eq!(item.status, WorkStatus::InOperation);
+    }
+
+    /// Only failures since the latest success count towards the cap.
+    #[tokio::test]
+    async fn retry_cap_counts_consecutive_failures_only() {
+        let repository = MemoryRepository::new();
+        let (_, created) = plan_once(&repository, &pressure_recommendation(0.81, 3)).await;
+        let mut failed = created;
+        failed.status = WorkStatus::Failure;
+        repository.upsert_work_item(&failed).await.expect("fail");
+        let now = now_utc();
+        record_failure(
+            &repository,
+            &failed,
+            now - chrono::Duration::days(3),
+            ExecutionStatus::Failure,
+        )
+        .await;
+        record_failure(
+            &repository,
+            &failed,
+            now - chrono::Duration::days(2),
+            ExecutionStatus::Failure,
+        )
+        .await;
+        record_failure(
+            &repository,
+            &failed,
+            now - chrono::Duration::days(1),
+            ExecutionStatus::Success,
+        )
+        .await;
+        record_failure(
+            &repository,
+            &failed,
+            now - chrono::Duration::hours(7),
+            ExecutionStatus::Failure,
+        )
+        .await;
+        // Blocked executions never reached Refiner and do not count.
+        record_failure(
+            &repository,
+            &failed,
+            now - chrono::Duration::hours(6),
+            ExecutionStatus::Blocked,
+        )
+        .await;
+
+        let decision = failed_item_retry_decision(
+            &repository,
+            &failed,
+            &crate::config::PlanningConfig::default(),
+        )
+        .await
+        .expect("decision");
+        assert_eq!(decision, RetryDecision::Allowed);
+    }
+
+    #[test]
+    fn retry_backoff_grows_exponentially_and_is_capped() {
+        let planning = crate::config::PlanningConfig {
+            failed_item_retry_max_attempts: 10,
+            failed_item_retry_backoff_seconds: 3_600,
+            failed_item_retry_max_backoff_seconds: 4 * 3_600,
+            ..crate::config::PlanningConfig::default()
+        };
+        let failed_at = now_utc();
+        let until = |failures| match retry_decision(failures, Some(failed_at), &planning, failed_at)
+        {
+            RetryDecision::CoolingDown { until, .. } => until - failed_at,
+            other => panic!("expected cooldown, got {other:?}"),
+        };
+        assert_eq!(until(1), chrono::Duration::hours(1));
+        assert_eq!(until(2), chrono::Duration::hours(2));
+        assert_eq!(until(3), chrono::Duration::hours(4));
+        assert_eq!(until(9), chrono::Duration::hours(4), "capped");
+        assert_eq!(
+            retry_decision(0, Some(failed_at), &planning, failed_at),
+            RetryDecision::Allowed
+        );
+        assert_eq!(
+            retry_decision(10, Some(failed_at), &planning, failed_at),
+            RetryDecision::Exhausted { failures: 10 }
+        );
+        assert_eq!(
+            retry_decision(
+                1,
+                Some(failed_at),
+                &planning,
+                failed_at + chrono::Duration::hours(1)
+            ),
+            RetryDecision::Allowed
+        );
+        let disabled = crate::config::PlanningConfig {
+            failed_item_retry_max_attempts: 0,
+            ..planning
+        };
+        assert_eq!(
+            retry_decision(
+                1,
+                Some(failed_at),
+                &disabled,
+                failed_at + chrono::Duration::days(30)
+            ),
+            RetryDecision::Exhausted { failures: 1 }
+        );
+    }
+
+    #[test]
+    fn plan_scope_ignores_measurements_and_executor_keys() {
+        let base = json!({"action": "reduce", "utilisation": 0.8, "headline": "x", "nested": {"n": 3, "s": "keep"}});
+        let drifted = json!({"action": "reduce", "utilisation": 0.9, "headline": "y", "nested": {"n": 4, "s": "keep"}, "release_candidate": {"c": 1}});
+        assert_eq!(
+            recommendation_plan_scope(&base),
+            recommendation_plan_scope(&drifted)
+        );
+        let changed = json!({"action": "reduce", "nested": {"n": 3, "s": "other"}});
+        assert_ne!(
+            recommendation_plan_scope(&base),
+            recommendation_plan_scope(&changed)
+        );
     }
 }

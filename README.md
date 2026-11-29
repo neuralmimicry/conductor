@@ -78,6 +78,8 @@ Read APIs are protected by default. Set `allow_dashboard_without_token` to `true
 
 - Planner-generated work items start at `development`.
 - Successful verification can auto-promote the same work item through `testing`, `integration`, `integration_testing`, `uat`, and `production`.
+- Planning refreshes never move a promoted item back: the delivery stage, rollout strategy and validated stages belong to the executor. Only a change in the recommended scope (title, target, dependencies or plan action) clears the approval, and an item that was already validated past `development` then restarts there.
+- A failed item is reopened automatically at most `planning.failed_item_retry_max_attempts` times in a row, each time after an exponential backoff (`failed_item_retry_backoff_seconds`, doubling, capped at `failed_item_retry_max_backoff_seconds`). After that an admin must reopen it.
 - Production must use `canary` or `red_green`; `direct` production rollout is blocked by policy.
 - Services can expose their inferred deployment environment through discovery, and the dashboard shows environment, stage, and rollout together.
 - DORA metrics are calculated from production-stage execution history over the configured rolling window.

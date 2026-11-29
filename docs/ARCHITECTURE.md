@@ -59,6 +59,9 @@ The main loops are:
   - Persists typed findings and converts them into prioritized work items and dependency edges.
   - Seeds staged delivery metadata for every new recommendation.
   - Preserves admin overrides during planner refreshes.
+  - Treats delivery stage, rollout strategy, validated stages and the executor's release-candidate plan keys as executor-owned, so a refresh never resets a promoted item.
+  - Compares recommendations by scope only (title, target, dependencies, plan without live measurements), writes nothing when the scope is unchanged, and skips items that are executing.
+  - Reopens failed items under a bounded policy: consecutive failures since the last success are capped, and each retry waits an exponential backoff.
 - `src/executor.rs`
   - Converts approved work items into Refiner execution attempts.
   - Uses DB-backed claiming to avoid duplicate execution dispatch.

@@ -127,6 +127,7 @@ planning:
   auto_queue: true
   failed_item_retry_max_attempts: 2
   failed_item_retry_backoff_seconds: 21600
+  failed_item_retry_max_backoff_seconds: 604800
   gail_workflow: "conductor_improvement_planner"
   minimum_priority: 40
   max_prompt_chars: 12000
