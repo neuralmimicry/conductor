@@ -187,6 +187,7 @@ docker run --rm -p 8091:8091 \
 - Finding generation failures usually indicate schema drift between persisted snapshots and planner expectations; planning will fail loudly rather than queue evidence-free work.
 - Probe failures are classified into degraded, unreachable, or missing states based on the upstream error signature.
 - Migration failures usually indicate a bad database URL, insufficient permissions, or startup from a directory that does not contain `migrations/`.
+- Workload recovery, host recovery and maintenance-window planning read only their own event types (newest 5 000 each). Unrelated event volume no longer makes their history look incomplete. If one of them does reach 5 000 events, that loop stops scheduling new actions or proposals, and maintenance decisions return 409, until an operator reviews and prunes the history.
 - If a Conductor instance exits after claiming a work item but before starting execution, the claim expires after `execution.claim_ttl_seconds` and the item becomes runnable again.
 
 ## Verification

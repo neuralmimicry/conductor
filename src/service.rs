@@ -237,6 +237,20 @@ impl ConductorService {
     /// is gated by a fresh dependency graph, live Prometheus/Grafana probes,
     /// Continuum's read-only host/rollout preflight, and a durable action event.
     /// The default configuration is disabled and dry-run.
+    /// Workload recovery events, newest first, and whether the read is
+    /// complete (fewer than [`WORKLOAD_RECOVERY_HISTORY_LIMIT`] events).
+    async fn load_workload_recovery_events(&self) -> Result<(Vec<ConductorEvent>, bool)> {
+        let events = self
+            .repository
+            .list_conductor_events_by_types(
+                &WORKLOAD_RECOVERY_EVENT_TYPES,
+                WORKLOAD_RECOVERY_HISTORY_LIMIT,
+            )
+            .await?;
+        let complete = events.len() < WORKLOAD_RECOVERY_HISTORY_LIMIT;
+        Ok((events, complete))
+    }
+
     pub async fn run_recovery_cycle(&self) -> Result<usize> {
         let policy = &self.config.recovery;
         if !policy.enabled || policy.targets.is_empty() {
@@ -262,8 +276,12 @@ impl ConductorService {
             ContinuumClient::from_sources(&self.config.integrations.continuum, continuum_service)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("Continuum recovery integration is disabled"))?;
-        let events = self.repository.list_conductor_events(5_000).await?;
-        let event_history_complete = events.len() < 5_000;
+        // Pending actions, cooldowns and rate limits depend only on workload
+        // recovery events.  Reading them by type keeps unrelated high-volume
+        // events (execution heartbeats, discovery) from filling the window,
+        // which used to make the history look incomplete and stop every new
+        // recovery action.
+        let (events, event_history_complete) = self.load_workload_recovery_events().await?;
         if !event_history_complete {
             tracing::warn!(
                 "recovery will reconcile pending actions but schedule no new actions because event history reached its safety limit"
@@ -1814,11 +1832,12 @@ impl ConductorService {
         if !policy.enabled {
             return Ok(0);
         }
-        let events = self.repository.list_conductor_events(5_000).await?;
-        let history_complete = events.len() < 5_000;
+        // Proposal de-duplication reads only maintenance-window events; see
+        // load_maintenance_window_events.
+        let (events, history_complete) = self.load_maintenance_window_events().await?;
         if !history_complete {
             tracing::warn!(
-                "Conductor event history reached its limit; maintenance proposal creation is suppressed"
+                "maintenance-window event history reached its limit; maintenance proposal creation is suppressed"
             );
         }
         let now = now_utc();
@@ -2082,8 +2101,24 @@ impl ConductorService {
         Ok(created)
     }
 
+    /// Maintenance-window proposals and decisions, newest first, and whether
+    /// the read is complete.  Reading by type keeps unrelated high-volume
+    /// events from pushing proposals out of the window, which used to hide
+    /// proposals, allow duplicate decisions and suppress new proposals.
+    async fn load_maintenance_window_events(&self) -> Result<(Vec<ConductorEvent>, bool)> {
+        let events = self
+            .repository
+            .list_conductor_events_by_types(
+                &MAINTENANCE_WINDOW_EVENT_TYPES,
+                MAINTENANCE_HISTORY_LIMIT,
+            )
+            .await?;
+        let complete = events.len() < MAINTENANCE_HISTORY_LIMIT;
+        Ok((events, complete))
+    }
+
     pub async fn maintenance_windows(&self) -> Result<Value> {
-        let events = self.repository.list_conductor_events(5_000).await?;
+        let (events, history_complete) = self.load_maintenance_window_events().await?;
         let observations = self.repository.list_maintenance_observations().await?;
         let observations_by_chassis = observations
             .iter()
@@ -2219,7 +2254,7 @@ impl ConductorService {
             "chassis": self.config.maintenance.chassis,
             "windows": windows,
             "observations": current_observations,
-            "history_complete": events.len() < 5_000,
+            "history_complete": history_complete,
             "evacuation_automation_available": false,
             "limitation": "Conductor records paired-chassis plans and admin decisions. Continuum currently exposes no general workload evacuation, maintenance completion, or restore/rebalance operation, so accepting a window does not change service placement.",
         }))
@@ -2244,7 +2279,14 @@ impl ConductorService {
         {
             return Err(ApiError::bad_request("maintenance proposal ID is invalid"));
         }
-        let events = self.repository.list_conductor_events(5_000).await?;
+        let (events, history_complete) = self.load_maintenance_window_events().await?;
+        if !history_complete {
+            // A decision is one-shot; without the full history an earlier
+            // decision for this proposal could be outside the window.
+            return Err(ApiError::conflict(
+                "maintenance-window history is incomplete; review stored decisions before deciding",
+            ));
+        }
         let proposal = events.iter().find(|event| {
             event.event_type == "maintenance.window.proposed"
                 && event.payload.get("proposal_id").and_then(Value::as_str) == Some(proposal_id)
@@ -8200,6 +8242,26 @@ fn conductor_self_test_service(
     }
 }
 
+/// Event types the Kubernetes workload recovery loop derives its pending
+/// actions, cooldowns, rate limits and dry-run cadence from.
+const WORKLOAD_RECOVERY_EVENT_TYPES: [&str; 7] = [
+    "recovery.action_started",
+    "recovery.action_verified",
+    "recovery.action_failed",
+    "recovery.action_reconciled",
+    "recovery.action_resume_attempted",
+    "recovery.advisory_blocked",
+    "recovery.dry_run",
+];
+/// Recovery history beyond this many events is treated as incomplete, and no
+/// new workload restart is scheduled until an operator reviews it.
+const WORKLOAD_RECOVERY_HISTORY_LIMIT: usize = 5_000;
+/// Event types maintenance-window planning and decisions read.
+const MAINTENANCE_WINDOW_EVENT_TYPES: [&str; 2] =
+    ["maintenance.window.proposed", "maintenance.window.decision"];
+/// Maintenance history beyond this many events is treated as incomplete: no
+/// new proposal is created and no decision is accepted.
+const MAINTENANCE_HISTORY_LIMIT: usize = 5_000;
 const HOST_RECOVERY_ACTION_EVENT_TYPES: [&str; 2] =
     ["host_recovery.action_intent", "host_recovery.action_result"];
 const HOST_RECOVERY_ASSESSED_EVENT_TYPE: &str = "host_recovery.assessed";
@@ -8571,6 +8633,58 @@ mod tests {
     async fn closed_local_port() -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         listener.local_addr().expect("addr").port()
+    }
+
+    /// The 5 000-event window that PR #30 fixed for host recovery also
+    /// starved Kubernetes workload recovery: unrelated events filled the
+    /// window, the history looked incomplete and no restart was scheduled,
+    /// while older pending actions dropped out of view.
+    #[tokio::test]
+    async fn workload_recovery_history_ignores_unrelated_event_volume() {
+        let repository = Arc::new(MemoryRepository::new());
+        let started = ConductorEvent::new(
+            "recovery.action_started",
+            "restart requested",
+            json!({"request_id": "req-1", "target_id": "cluster/ns/deploy"}),
+        );
+        repository
+            .insert_conductor_event(&started)
+            .await
+            .expect("recovery event");
+        for _ in 0..5_001 {
+            repository
+                .insert_conductor_event(&ConductorEvent::new(
+                    "execution.refiner_status",
+                    "unrelated",
+                    json!({}),
+                ))
+                .await
+                .expect("unrelated event");
+        }
+        let service = ConductorService::new(
+            ConductorConfig::default(),
+            repository.clone(),
+            build_http_client(2).expect("HTTP client"),
+        );
+        let (events, complete) = service
+            .load_workload_recovery_events()
+            .await
+            .expect("history");
+        assert!(complete, "unrelated events must not exhaust the window");
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            pending_recovery_actions(&events).len(),
+            1,
+            "pending action still visible"
+        );
+
+        // Before the fix the loop read the newest 5 000 events of any type.
+        let untyped = repository
+            .list_conductor_events(5_000)
+            .await
+            .expect("events");
+        assert_eq!(untyped.len(), 5_000);
+        assert!(pending_recovery_actions(&untyped).is_empty());
     }
 
     #[tokio::test]
