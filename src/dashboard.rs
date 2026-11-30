@@ -1,9 +1,170 @@
-use axum::response::Html;
+//! Admin dashboard page and its scripts.
+//!
+//! The page renders data from outside Conductor (Jira, Confluence, Gail,
+//! findings, validation output), so it is served with a strict
+//! Content-Security-Policy: scripts only from this origin and no inline
+//! script or event-handler attributes.  The scripts are therefore separate
+//! files (`/dashboard/render.js`, `/dashboard/app.js`); all markup for
+//! external data is built by the escaping renderers in
+//! `assets/dashboard-render.js`.
 
-pub fn render_dashboard(title: &str, version: &str) -> Html<String> {
-    Html(
-        include_str!("../assets/dashboard.html")
-            .replace("__TITLE__", title)
-            .replace("__VERSION__", version),
+use axum::{
+    http::{HeaderName, HeaderValue, header},
+    response::{Html, IntoResponse, Response},
+};
+
+/// Policy for the dashboard and its scripts.  `style-src 'unsafe-inline'`
+/// remains because the page uses a `<style>` block and computed `style`
+/// attributes; it cannot run script.
+pub const DASHBOARD_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+
+const DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
+const DASHBOARD_RENDER_JS: &str = include_str!("../assets/dashboard-render.js");
+const DASHBOARD_APP_JS: &str = include_str!("../assets/dashboard.js");
+
+fn security_headers() -> [(HeaderName, HeaderValue); 5] {
+    [
+        (
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(DASHBOARD_CONTENT_SECURITY_POLICY),
+        ),
+        (
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ),
+        (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+        (
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        ),
+        (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+    ]
+}
+
+fn escape_html(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+pub fn render_dashboard(title: &str, version: &str) -> Response {
+    let page = DASHBOARD_HTML
+        .replace("__TITLE__", &escape_html(title))
+        .replace("__VERSION__", &escape_html(version));
+    (security_headers(), Html(page)).into_response()
+}
+
+fn script(body: &'static str) -> Response {
+    (
+        security_headers(),
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/javascript; charset=utf-8"),
+        )],
+        body,
     )
+        .into_response()
+}
+
+/// `GET /dashboard/render.js`: escaping primitives and pure renderers.
+pub async fn dashboard_render_script() -> Response {
+    script(DASHBOARD_RENDER_JS)
+}
+
+/// `GET /dashboard/app.js`: dashboard behaviour.
+pub async fn dashboard_app_script() -> Response {
+    script(DASHBOARD_APP_JS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_title_is_escaped() {
+        let response = render_dashboard("<script>alert(1)</script>", "1.0");
+        let csp = response
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .expect("csp");
+        assert!(csp.to_str().unwrap().contains("script-src 'self'"));
+        assert_eq!(
+            escape_html("<a href=\"x\">'"),
+            "&lt;a href=&quot;x&quot;&gt;&#39;"
+        );
+    }
+
+    /// CONDUCTOR-G04 static guards: no inline script for the CSP to allow,
+    /// and the admin token is never written to persistent localStorage.
+    #[test]
+    fn dashboard_has_no_inline_script_and_no_persistent_token() {
+        let html = DASHBOARD_HTML.to_ascii_lowercase();
+        for (index, _) in html.match_indices("<script") {
+            let tag_end = html[index..].find('>').expect("script tag end") + index;
+            assert!(
+                html[index..tag_end].contains(" src="),
+                "inline <script> blocks are blocked by the CSP"
+            );
+            let close = html[tag_end..].find("</script>").expect("script close") + tag_end;
+            assert!(
+                html[tag_end + 1..close].trim().is_empty(),
+                "script body must be empty"
+            );
+        }
+        for attribute in [
+            " onclick=",
+            " onerror=",
+            " onload=",
+            " onchange=",
+            "javascript:",
+        ] {
+            assert!(!html.contains(attribute), "inline handler {attribute}");
+        }
+        assert!(!DASHBOARD_APP_JS.contains("localStorage.setItem(TOKEN_STORAGE_KEY"));
+        assert!(!DASHBOARD_APP_JS.contains("localStorage.setItem('conductor_admin_token'"));
+        assert!(DASHBOARD_APP_JS.contains("sessionStorage.setItem(TOKEN_STORAGE_KEY"));
+        assert!(!DASHBOARD_APP_JS.contains("eval("));
+    }
+
+    /// The renderers that showed external data unescaped must be built from
+    /// the escaping `html` template (see scripts/dashboard-render.test.mjs
+    /// for the behavioural test).
+    #[test]
+    fn external_data_renderers_use_the_escaping_template() {
+        for renderer in [
+            "workItemRowsHtml(items, state.selectedWorkItemId)",
+            "servicesHtml(services)",
+            "cyclesHtml(cycles)",
+            "traceabilityHtml(traceability)",
+            "summaryCardsHtml(summary)",
+            "externalReferenceHtml(summary)",
+            "estateGraphHtml(graph)",
+        ] {
+            assert!(DASHBOARD_APP_JS.contains(renderer), "{renderer}");
+        }
+        for function in [
+            "function workItemRowsHtml",
+            "function servicesHtml",
+            "function cyclesHtml",
+            "function traceabilityHtml",
+        ] {
+            let start = DASHBOARD_RENDER_JS.find(function).expect(function);
+            let body = &DASHBOARD_RENDER_JS[start..];
+            let body = &body[..body.find("\n  }\n").expect("function end")];
+            assert!(body.contains("html`"), "{function} uses html``");
+            assert!(
+                !body.contains(".join('')"),
+                "{function} must not join raw strings into markup"
+            );
+        }
+    }
 }

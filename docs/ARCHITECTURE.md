@@ -157,6 +157,7 @@ Treated as the programme-management and documentation surface. Conductor can now
 - Release gates are stage-aware: UAT and production require explicit approval when policy is enabled, and production requires a controlled rollout strategy.
 - Upstream bearer tokens are per-integration and remain out of source control.
 - Atlassian operations require explicit credentials and stay within the same admin-token boundary as other mutating Conductor APIs.
+- The admin dashboard treats every displayed value as untrusted (Jira/Confluence text, Gail output, findings, validation output): markup is built only by the escaping renderers in `assets/dashboard-render.js`, the page and its scripts are served with a CSP that forbids inline script, and the admin token is held in `sessionStorage`, not `localStorage`.
 
 ## Next Iterations
 

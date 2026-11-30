@@ -173,7 +173,8 @@ docker run --rm -p 8091:8091 \
 ## Admin Workflow
 
 1. Open `/dashboard`.
-2. Load the admin token if one is configured.
+2. Load the admin token if one is configured. The dashboard keeps it in `sessionStorage` for that tab only (it is cleared when the tab closes; a token left in `localStorage` by an older dashboard is removed on load), so it has to be entered again in a new tab.
+   - The dashboard page and scripts are served with a strict Content-Security-Policy (`script-src 'self'`, no inline script, `object-src 'none'`, `frame-ancestors 'none'`). Its scripts are `assets/dashboard-render.js` (escaping renderers, served at `/dashboard/render.js`) and `assets/dashboard.js` (`/dashboard/app.js`); both are compiled into the binary. Render any external or LLM-generated value through the `html` tagged template in `dashboard-render.js`; `scripts/dashboard-render.test.mjs` feeds hostile values through every renderer.
 3. Inspect the topology and queue.
 4. Trigger discovery or planning on demand when upstream state changes.
 5. Review typed findings through the API before approving or reprioritising downstream work.
@@ -206,6 +207,7 @@ Run these checks before shipping changes:
 cargo fmt
 cargo check
 cargo test
+node --test scripts/*.test.mjs
 ```
 
 For a live local verification after startup:
