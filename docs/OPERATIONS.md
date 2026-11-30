@@ -152,6 +152,8 @@ Important Refiner and Tracey sync controls in `config/conductor.yaml`:
 - `integrations.prometheus`: probes Prometheus runtime and target coverage so service-specific scrape failures can become improvement findings.
 - `integrations.postgres.connection_string`: optional dedicated shared-instance DSN; when unset Conductor falls back to `CONDUCTOR_DATABASE_URL`.
 - `integrations.shared_storage.mount_path`: optional mounted shared-storage root. Set this explicitly when Conductor runs outside the storage host or when the NFS export is mounted at a non-default path.
+- `integrations.shared_storage.probe_timeout_seconds` (default `10`): deadline for the stat/statvfs calls on that mount. They run on a dedicated probe thread, so a hard NFS mount whose server is gone no longer blocks the async runtime or discovery. Past the deadline the storage is reported unreachable. While a timed-out call is still stuck, later probes of the same path fail fast instead of starting more threads.
+- `discovery.probe_deadline_seconds` (default `60`): overall deadline for one service probe, on top of the per-request `discovery.service_timeout_seconds`. A probe that exceeds it reports the service unreachable.
 
 ## Running Locally
 

@@ -269,7 +269,28 @@ pub async fn fetch_latest_github_actions_evidence(
     })
 }
 
+/// Probe one service within `discovery.probe_deadline_seconds`.
+///
+/// Every probe is bounded, so one slow or hung dependency cannot stall the
+/// discovery loop (which planning and approvals share).  An expired deadline
+/// is reported as a `timeout` error and classified as unreachable.
 pub async fn probe_service(
+    client: &Client,
+    config: &ConductorConfig,
+    service: &ServiceSnapshot,
+) -> Result<ProbeResult> {
+    let deadline = Duration::from_secs(config.discovery.probe_deadline_seconds.max(1));
+    match tokio::time::timeout(deadline, probe_service_unbounded(client, config, service)).await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow!(
+            "timeout: probe of {} exceeded its {}s deadline",
+            service.service_key,
+            deadline.as_secs()
+        )),
+    }
+}
+
+async fn probe_service_unbounded(
     client: &Client,
     config: &ConductorConfig,
     service: &ServiceSnapshot,
@@ -1644,6 +1665,11 @@ fn postgres_observability_permission_error(error: &sqlx::Error) -> bool {
         .contains("permission denied for view pg_stat_database")
 }
 
+/// Probe the shared-storage mount without blocking the async runtime.
+///
+/// The filesystem calls run on a dedicated thread under
+/// `integrations.shared_storage.probe_timeout_seconds`; see
+/// [`run_filesystem_probe`].
 async fn probe_shared_storage(
     config: &ConductorConfig,
     service: &ServiceSnapshot,
@@ -1651,7 +1677,103 @@ async fn probe_shared_storage(
     let mount_path =
         resolve_shared_storage_mount_path(&config.integrations.shared_storage, service)
             .ok_or_else(|| anyhow!("not_found: no shared storage mount path available"))?;
-    let metadata = fs::metadata(&mount_path).map_err(|error| {
+    let timeout = Duration::from_secs(
+        config
+            .integrations
+            .shared_storage
+            .probe_timeout_seconds
+            .max(1),
+    );
+    let read_only_expected = config.integrations.shared_storage.read_only_expected;
+    let expected_subdirectories = shared_storage_expected_subdirectories(service);
+    run_filesystem_probe(mount_path, timeout, move |mount_path| {
+        inspect_shared_storage(&mount_path, expected_subdirectories, read_only_expected)
+    })
+    .await
+}
+
+/// Paths whose filesystem probe has not returned yet, including probes
+/// abandoned after their timeout.
+fn filesystem_probes_in_flight() -> &'static std::sync::Mutex<BTreeSet<PathBuf>> {
+    static IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<BTreeSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    IN_FLIGHT.get_or_init(Default::default)
+}
+
+/// Run blocking filesystem work for `path` on its own thread with a timeout.
+///
+/// A stat on a hard NFS mount whose server is unreachable can block forever
+/// and cannot be cancelled.  Running it inline stalled a Tokio worker and the
+/// whole discovery loop.  `spawn_blocking` would avoid stalling the worker,
+/// but a thread that never returns would still hold a blocking-pool slot and
+/// delay runtime shutdown, so a detached thread is used and abandoned at the
+/// deadline.  At most one such thread exists per path: while an earlier probe
+/// of the same path is still stuck, later probes fail fast instead of piling
+/// up threads.
+async fn run_filesystem_probe<T, F>(path: PathBuf, timeout: Duration, work: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(PathBuf) -> Result<T> + Send + 'static,
+{
+    {
+        let mut in_flight = filesystem_probes_in_flight()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !in_flight.insert(path.clone()) {
+            return Err(anyhow!(
+                "timeout: an earlier filesystem probe of {} has not returned; the mount is likely hung",
+                path.display()
+            ));
+        }
+    }
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let thread_path = path.clone();
+    let spawned = std::thread::Builder::new()
+        .name("conductor-fs-probe".to_string())
+        .spawn(move || {
+            let result = work(thread_path.clone());
+            filesystem_probes_in_flight()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&thread_path);
+            let _ = sender.send(result);
+        });
+    if let Err(error) = spawned {
+        filesystem_probes_in_flight()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&path);
+        return Err(anyhow!("cannot start filesystem probe thread: {error}"));
+    }
+    match tokio::time::timeout(timeout, receiver).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err(anyhow!(
+            "filesystem probe of {} ended without a result",
+            path.display()
+        )),
+        Err(_) => {
+            tracing::warn!(
+                target: "conductor::probe",
+                path = %path.display(),
+                timeout_seconds = timeout.as_secs(),
+                "filesystem probe timed out; the mount may be hung"
+            );
+            Err(anyhow!(
+                "timeout: filesystem probe of {} did not return within {}s; the mount may be hung",
+                path.display(),
+                timeout.as_secs()
+            ))
+        }
+    }
+}
+
+/// Blocking part of the shared-storage probe.  Runs on a probe thread.
+fn inspect_shared_storage(
+    mount_path: &Path,
+    expected_subdirectories: Vec<String>,
+    read_only_expected: bool,
+) -> Result<ProbeResult> {
+    let metadata = fs::metadata(mount_path).map_err(|error| {
         anyhow!(
             "not_found: shared storage path {} is not accessible: {}",
             mount_path.display(),
@@ -1665,8 +1787,7 @@ async fn probe_shared_storage(
         ));
     }
 
-    let filesystem = stat_filesystem(&mount_path)?;
-    let expected_subdirectories = shared_storage_expected_subdirectories(service);
+    let filesystem = stat_filesystem(mount_path)?;
     let subdirectories = expected_subdirectories
         .iter()
         .map(|name| {
@@ -1689,7 +1810,7 @@ async fn probe_shared_storage(
                 .map(ToString::to_string)
         })
         .collect::<Vec<_>>();
-    let mount_info = mount_info_for_path(&mount_path);
+    let mount_info = mount_info_for_path(mount_path);
     let usage_ratio = if filesystem.bytes_total > 0 {
         1.0 - (filesystem.bytes_available as f64 / filesystem.bytes_total as f64)
     } else {
@@ -1734,7 +1855,7 @@ async fn probe_shared_storage(
             "subdirectories": subdirectories,
             "missing_subdirectories": missing_subdirectories,
         }),
-        health: if (filesystem.read_only && !config.integrations.shared_storage.read_only_expected)
+        health: if (filesystem.read_only && !read_only_expected)
             || usage_ratio >= 0.95
             || inode_usage_ratio >= 0.95
             || (expected_subdirectories_len > 0
@@ -2610,6 +2731,82 @@ mod tests {
         );
         assert_eq!(probe.metrics["ai_orchestration"]["limit"].as_u64(), Some(8));
 
+        handle.abort();
+    }
+
+    /// CONDUCTOR-G06: a filesystem call that never returns (a hard NFS
+    /// mount with its server gone) must time out without blocking the
+    /// runtime, and must not pile up probe threads.
+    #[tokio::test]
+    async fn filesystem_probe_times_out_and_does_not_pile_up_threads() {
+        let path = PathBuf::from(format!("/conductor-test/hung-{}", uuid::Uuid::new_v4()));
+        let started = std::time::Instant::now();
+        let error = run_filesystem_probe(path.clone(), Duration::from_millis(200), |_| {
+            std::thread::sleep(Duration::from_millis(1_500));
+            Ok(())
+        })
+        .await
+        .expect_err("hung probe times out");
+        assert!(started.elapsed() < Duration::from_millis(1_000));
+        assert!(error.to_string().starts_with("timeout:"), "{error}");
+
+        // The stuck thread still owns the path: no second thread is started.
+        let error = run_filesystem_probe(path.clone(), Duration::from_secs(5), |_| Ok(()))
+            .await
+            .expect_err("fails fast while the earlier probe is stuck");
+        assert!(error.to_string().contains("has not returned"), "{error}");
+
+        // Once the stuck call returns, probing works again.
+        tokio::time::sleep(Duration::from_millis(1_600)).await;
+        run_filesystem_probe(path, Duration::from_secs(5), |_| Ok(()))
+            .await
+            .expect("probe after recovery");
+    }
+
+    #[tokio::test]
+    async fn shared_storage_probe_inspects_a_local_mount() {
+        let mount = tempfile::tempdir().expect("tempdir");
+        let mut config = ConductorConfig::default();
+        config.integrations.shared_storage.mount_path = Some(mount.path().to_path_buf());
+        let mut service = sample_refiner_service("http://127.0.0.1:9".to_string());
+        service.service_key = "shared-storage".to_string();
+        let probe = probe_service(&build_http_client(2).unwrap(), &config, &service)
+            .await
+            .expect("storage probe");
+        assert_eq!(
+            probe.metrics["mount_path"].as_str(),
+            Some(mount.path().display().to_string().as_str())
+        );
+        assert!(
+            probe.metrics["filesystem"]["bytes_total"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
+    }
+
+    /// Every probe has an overall deadline, even when its HTTP client would
+    /// wait longer (here: a peer that accepts and never answers).
+    #[tokio::test]
+    async fn probe_service_enforces_an_overall_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let mut config = ConductorConfig::default();
+        config.discovery.probe_deadline_seconds = 1;
+        let mut service = sample_refiner_service(format!("http://{addr}"));
+        service.service_key = "webots".to_string();
+        let started = std::time::Instant::now();
+        let error = probe_service(&build_http_client(30).unwrap(), &config, &service)
+            .await
+            .expect_err("deadline");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(error.to_string().contains("timeout"), "{error}");
         handle.abort();
     }
 
