@@ -25,7 +25,9 @@ use crate::{
     policy::{evaluate_work_item_with_repositories, policy_evaluation_to_value},
     recovery::deployment_dependency_blockers,
     repository::ConductorRepository,
-    validation::{failure_reasons, preview_independent_validation, run_independent_validation},
+    validation::{
+        ProducedChange, failure_reasons, preview_independent_validation, run_independent_validation,
+    },
 };
 
 pub type ExecutionEventCallback = Arc<dyn Fn(ConductorEvent) + Send + Sync>;
@@ -986,10 +988,14 @@ async fn dispatch_claimed_work_item_inner(
             json!(current_rollout.as_str()),
         );
     }
+    // Validate the change Refiner produced, not the read-only estate mount.
+    let produced_change = produced_change(&terminal, &execution.request_payload);
     let independent_validation = run_independent_validation_with_heartbeat(
         &config.validation,
         target_service,
         &policy.required_verifications,
+        &produced_change,
+        config.discovery.github.token.as_deref(),
         &mut execution,
         repository,
     )
@@ -3102,14 +3108,40 @@ fn verify_refiner_result(detail: &Value) -> Value {
 /// several checks and the aggregate duration may exceed the stale-execution
 /// threshold.  Without this heartbeat a healthy, long-running verification is
 /// indistinguishable from a crashed Conductor process after a restart.
+/// The commit, branch and remote of the change a Refiner job produced.
+///
+/// The commit comes from the terminal job detail ([`extract_commit_sha`]).
+/// The branch is Refiner's reported `repo_info.branch`, else the work branch
+/// Conductor requested; the remote is the reported or requested `repo_url`.
+fn produced_change(terminal: &Value, request_payload: &Value) -> ProducedChange {
+    let text = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string)
+    };
+    ProducedChange {
+        commit_sha: extract_commit_sha(terminal),
+        branch: text(terminal.pointer("/repo_info/branch"))
+            .or_else(|| text(terminal.pointer("/repo_info/work_branch")))
+            .or_else(|| text(request_payload.get("work_branch"))),
+        repo_url: text(terminal.pointer("/repo_info/repo_url"))
+            .or_else(|| text(request_payload.get("repo_url"))),
+    }
+}
+
 async fn run_independent_validation_with_heartbeat(
     config: &crate::config::ValidationConfig,
     service: Option<&ServiceSnapshot>,
     required_checks: &[String],
+    change: &ProducedChange,
+    github_token: Option<&str>,
     execution: &mut WorkExecution,
     repository: &dyn ConductorRepository,
 ) -> Result<crate::validation::IndependentValidationReport> {
-    let validation = run_independent_validation(config, service, required_checks);
+    let validation =
+        run_independent_validation(config, service, required_checks, change, github_token);
     tokio::pin!(validation);
     let heartbeat_seconds = (config.timeout_seconds.max(1).min(60)).min(30).max(5);
     let heartbeat_interval = Duration::from_secs(heartbeat_seconds);
@@ -4880,6 +4912,9 @@ mod tests {
                 reason: Some("cargo test exited with status 1".to_string()),
             }],
             summary: "independent validation failed".to_string(),
+            validated_commit: None,
+            validated_ref: None,
+            checkout_source: None,
         };
 
         merge_independent_validation(&mut verification, &report, true);
@@ -5124,6 +5159,33 @@ mod tests {
     /// CONDUCTOR-G05: the executor rewrote its claim-time copy, so an admin
     /// hold made during the run was undone by the auto-advance.  The hold
     /// must survive; the validated stage is still recorded as evidence.
+    #[test]
+    fn produced_change_prefers_refiner_reported_identity() {
+        let change = produced_change(
+            &json!({"repo_info": {
+                "commit_sha": "abcdef1234567",
+                "branch": "conductor/reported",
+                "repo_url": "https://github.com/neuralmimicry/gail"
+            }}),
+            &json!({"work_branch": "conductor/requested", "repo_url": "https://github.com/neuralmimicry/other"}),
+        );
+        assert_eq!(change.commit_sha.as_deref(), Some("abcdef1234567"));
+        assert_eq!(change.branch.as_deref(), Some("conductor/reported"));
+        assert_eq!(
+            change.repo_url.as_deref(),
+            Some("https://github.com/neuralmimicry/gail")
+        );
+
+        let fallback = produced_change(
+            &json!({"status": "completed"}),
+            &json!({"work_branch": "conductor/requested", "repo_url": "https://github.com/neuralmimicry/gail"}),
+        );
+        assert_eq!(fallback.commit_sha, None);
+        assert_eq!(fallback.branch.as_deref(), Some("conductor/requested"));
+        assert!(fallback.has_identity());
+        assert!(!produced_change(&json!({}), &json!({})).has_identity());
+    }
+
     #[tokio::test]
     async fn admin_hold_during_execution_is_not_overwritten() {
         let repository = Arc::new(MemoryRepository::new());

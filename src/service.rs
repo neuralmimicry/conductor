@@ -61,7 +61,7 @@ use crate::{
     recovery::{RecoveryAssessment, assess_recovery_target},
     repository::ConductorRepository,
     trends::collect_metric_samples,
-    validation::{failure_reasons, run_independent_validation},
+    validation::{failure_reasons, run_mounted_checkout_validation},
 };
 
 #[derive(Clone)]
@@ -2919,9 +2919,14 @@ impl ConductorService {
                 .find(|service| service.service_key == "conductor"),
         );
         let required_checks = project_native_verification_commands(Some(&conductor));
-        let report =
-            run_independent_validation(&self.config.validation, Some(&conductor), &required_checks)
-                .await;
+        // The self-test checks the deployed source tree itself, so it runs
+        // in the mounted checkout (Refiner changes use the produced commit).
+        let report = run_mounted_checkout_validation(
+            &self.config.validation,
+            Some(&conductor),
+            &required_checks,
+        )
+        .await;
         let healthy = report.passed && report.completeness == "full";
         let payload = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
 

@@ -129,7 +129,10 @@ Important validation controls in `config/conductor.yaml`:
 - `validation.enabled`: turns post-Refiner independent validation on or off.
 - `validation.require_success`: fails the execution when independent validation reports a failed or timed-out command.
 - `validation.allow_missing_tooling`: records missing local toolchains as `unavailable` instead of failing immediately.
-- `validation.timeout_seconds`: per-command timeout for local validation commands.
+- `validation.timeout_seconds`: per-command timeout for local validation commands, also applied to each git step of the checkout.
+- `validation.workspace_root` (default `/app/data/validation-workspaces`): writable directory for the per-execution checkout of the commit Refiner produced. Validation runs there, never in the read-only estate mount, and each checkout is removed afterwards.
+
+Independent validation checks out the exact change Refiner reported: the commit from `repo_info.commit_sha` (or the reported or requested work branch) is taken from the estate mount when it is already there, otherwise fetched with `--depth 1` from the reported `repo_url`. Only `https://` remotes and local paths are fetched; `github.com` fetches use `discovery.github.token` (`GITHUB_TOKEN`) through git's environment configuration, so private repositories need that token to have `contents: read`. The report records `validated_commit`, `validated_ref` and `checkout_source`. With `validation.require_success`, validation fails closed when Refiner reported no commit or branch, or when the checkout fails. The Conductor self-test is the one exception: it validates the mounted Conductor checkout itself.
 - `validation.max_commands`: upper bound on discovered project-native validation commands per execution.
 
 Important Atlassian controls in `config/conductor.yaml`:
