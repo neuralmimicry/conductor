@@ -61,6 +61,14 @@ pub fn build_router(service: ConductorService) -> Router {
         .route("/healthz", get(health))
         .route("/metrics", get(metrics))
         .route("/dashboard", get(dashboard))
+        .route(
+            "/dashboard/render.js",
+            get(crate::dashboard::dashboard_render_script),
+        )
+        .route(
+            "/dashboard/app.js",
+            get(crate::dashboard::dashboard_app_script),
+        )
         .nest_service("/assets", ServeDir::new("assets"))
         .route("/api/v1/summary", get(summary))
         .route("/api/v1/host-recovery", get(host_recovery_status))
@@ -1984,6 +1992,48 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// CONDUCTOR-G04: the dashboard and its scripts carry a CSP that forbids
+    /// inline script, so an injected `<img onerror>` cannot run even if a
+    /// renderer regresses.
+    #[tokio::test]
+    async fn dashboard_and_scripts_are_served_with_content_security_policy() {
+        let app = build_router(test_service());
+        for (uri, content_type) in [
+            ("/dashboard", "text/html"),
+            ("/dashboard/render.js", "text/javascript"),
+            ("/dashboard/app.js", "text/javascript"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let headers = response.headers();
+            let csp = headers
+                .get(axum::http::header::CONTENT_SECURITY_POLICY)
+                .and_then(|value| value.to_str().ok())
+                .expect("content-security-policy");
+            assert!(csp.contains("script-src 'self'"), "{uri}: {csp}");
+            assert!(!csp.contains("script-src 'self' 'unsafe-inline'"), "{uri}");
+            assert!(csp.contains("object-src 'none'"));
+            assert!(csp.contains("frame-ancestors 'none'"));
+            assert_eq!(
+                headers
+                    .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|value| value.to_str().ok()),
+                Some("nosniff")
+            );
+            assert!(
+                headers
+                    .get(axum::http::header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.starts_with(content_type)),
+                "{uri}"
+            );
+        }
     }
 
     #[tokio::test]
