@@ -93,7 +93,12 @@ pub struct DiscoveryConfig {
     pub local_repo_root: PathBuf,
     pub refresh_interval_seconds: u64,
     pub probe_services: bool,
+    /// Timeout for each HTTP request a probe makes.
     pub service_timeout_seconds: u64,
+    /// Overall deadline for one service probe, however many requests or
+    /// filesystem calls it makes.  A probe that exceeds it reports the
+    /// service as unreachable instead of stalling discovery.
+    pub probe_deadline_seconds: u64,
     pub github: GitHubDiscoveryConfig,
     pub repo_hints: RepoHints,
 }
@@ -194,6 +199,10 @@ pub struct SharedStorageIntegrationConfig {
     /// Conductor may inspect a deliberately read-only diagnostic mount while
     /// the underlying shared export remains writable to its real clients.
     pub read_only_expected: bool,
+    /// Deadline for the filesystem calls (stat, statvfs) on the mount.  A
+    /// hard NFS mount whose server is gone blocks those calls indefinitely;
+    /// past this deadline the probe reports the storage unreachable.
+    pub probe_timeout_seconds: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -534,6 +543,7 @@ impl Default for DiscoveryConfig {
             refresh_interval_seconds: 180,
             probe_services: true,
             service_timeout_seconds: 5,
+            probe_deadline_seconds: 60,
             github: GitHubDiscoveryConfig::default(),
             repo_hints: RepoHints::default(),
         }
@@ -626,6 +636,7 @@ impl Default for SharedStorageIntegrationConfig {
             enabled: true,
             mount_path: None,
             read_only_expected: false,
+            probe_timeout_seconds: 10,
         }
     }
 }
@@ -915,6 +926,9 @@ impl ConductorConfig {
         self.execution.claim_ttl_seconds = self.execution.claim_ttl_seconds.max(60);
         if self.discovery.service_timeout_seconds == 0 {
             self.discovery.service_timeout_seconds = 5;
+        }
+        if self.discovery.probe_deadline_seconds == 0 {
+            self.discovery.probe_deadline_seconds = 60;
         }
         if self.discovery.github.api_base_url.trim().is_empty() {
             self.discovery.github.api_base_url = "https://api.github.com".to_string();

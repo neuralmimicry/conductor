@@ -23,6 +23,7 @@ discovery:
   refresh_interval_seconds: 180
   probe_services: true
   service_timeout_seconds: 5
+  probe_deadline_seconds: 60
   github:
     enabled: true
     api_base_url: "https://api.github.com"
@@ -110,6 +111,7 @@ integrations:
   shared_storage:
     enabled: true
     mount_path: "${SHARED_STORAGE_MOUNT_PATH}"
+    probe_timeout_seconds: 10
   atlassian:
     enabled: true
     base_url: "${ATLASSIAN_BASE_URL}"
