@@ -1882,6 +1882,98 @@ mod tests {
         assert_eq!(status["evacuation_automation_available"], false);
     }
 
+    /// Unrelated event volume used to push maintenance proposals out of the
+    /// 5 000-event window: the proposal vanished from the status page and an
+    /// admin decision on it returned 404.
+    #[tokio::test]
+    async fn maintenance_proposal_survives_unrelated_event_volume() {
+        let mut config = ConductorConfig::default();
+        config.security.admin_token = Some("secret".to_string());
+        let repository = Arc::new(MemoryRepository::new());
+        let proposal_id = "centriq-qc04-qc05-feedfacefeedface";
+        let mut proposal = crate::models::ConductorEvent::new(
+            "maintenance.window.proposed",
+            "qc04 battery service proposal",
+            json!({
+                "proposal_id": proposal_id,
+                "chassis_id": "centriq-qc04-qc05",
+                "suggested_window_start": now_utc() + chrono::Duration::days(8),
+                "issue_generation": "episode-1",
+                "affected_devices": ["qc04"],
+            }),
+        );
+        proposal.status = Some("suggested".to_string());
+        repository
+            .insert_conductor_event(&proposal)
+            .await
+            .expect("proposal event");
+        for _ in 0..5_001 {
+            repository
+                .insert_conductor_event(&crate::models::ConductorEvent::new(
+                    "discovery.completed",
+                    "unrelated",
+                    json!({}),
+                ))
+                .await
+                .expect("unrelated event");
+        }
+        repository
+            .upsert_maintenance_observation(&crate::models::MaintenanceObservation {
+                chassis_id: "centriq-qc04-qc05".to_string(),
+                observed_at: now_utc(),
+                payload: json!({
+                    "issue_state": "active",
+                    "issue_generation": "episode-1",
+                    "all_members_fresh": true,
+                    "affected_devices": ["qc04"],
+                    "critical_sensors": ["SYS_V3_Battery"],
+                }),
+            })
+            .await
+            .expect("current BMC observation");
+        let app = build_router(ConductorService::new(
+            config,
+            repository.clone(),
+            build_http_client(2).expect("HTTP client"),
+        ));
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/maintenance-windows")
+                    .header("authorization", "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("status response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["history_complete"], json!(true));
+        assert!(
+            status.to_string().contains(proposal_id),
+            "proposal still listed"
+        );
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/maintenance-windows/{proposal_id}/decision"
+                    ))
+                    .header("authorization", "Bearer secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"decision":"reject"}"#))
+                    .unwrap(),
+            )
+            .await
+            .expect("decision response");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
     #[tokio::test]
     async fn accepted_maintenance_decision_is_persisted_but_does_not_start_evacuations() {
         let mut config = ConductorConfig::default();
