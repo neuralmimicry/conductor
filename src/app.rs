@@ -2628,6 +2628,66 @@ mod tests {
         );
     }
 
+    /// CONDUCTOR-G05: a PATCH carrying a stale `expected_version` is refused
+    /// with 409 and changes nothing.
+    #[tokio::test]
+    async fn work_item_patch_with_stale_version_returns_conflict() {
+        let service = test_service();
+        let item = WorkItem::from_new(NewWorkItem {
+            dedupe_key: None,
+            title: "Versioned".to_string(),
+            summary: "Fixture".to_string(),
+            target_service: None,
+            delivery_stage: None,
+            validated_stages: vec![],
+            rollout_strategy: None,
+            status: None,
+            priority: None,
+            progress_pct: None,
+            admin_override: false,
+            execution_approved: false,
+            verification_required: None,
+            tags: vec![],
+            plan: json!({}),
+            depends_on: vec![],
+            source: None,
+            scheduled_for: None,
+        });
+        service
+            .repository
+            .upsert_work_item(&item)
+            .await
+            .expect("item");
+        let app = build_router(service.clone());
+        let patch = |version: i64| {
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/work-items/{}", item.id))
+                .header("authorization", "Bearer secret")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"execution_approved": true, "expected_version": version}).to_string(),
+                ))
+                .unwrap()
+        };
+        let response = app.clone().oneshot(patch(0)).await.expect("stale patch");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let stored = service
+            .repository
+            .get_work_item(item.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!stored.execution_approved);
+
+        let response = app.oneshot(patch(stored.version)).await.expect("patch");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["execution_approved"], json!(true));
+        assert_eq!(payload["version"], json!(stored.version + 1));
+    }
+
     #[tokio::test]
     async fn execution_stream_requires_auth_when_token_is_configured() {
         let app = build_router(test_service());

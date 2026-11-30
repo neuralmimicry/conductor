@@ -445,6 +445,12 @@ pub struct WorkItemPatch {
     #[serde(default)]
     pub clear_schedule: bool,
     pub note: Option<String>,
+    /// Optimistic-concurrency precondition.  When set, the patch is applied
+    /// only if the stored row still has this `version`; otherwise the write
+    /// is refused with [`WorkItemVersionConflict`] (HTTP 409).  Clients that
+    /// edit from a previously read copy should send the version they read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -482,7 +488,55 @@ pub struct WorkItem {
     pub last_policy: Value,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Row version for optimistic concurrency.  Every stored change bumps it
+    /// by one; conditional writes ([`crate::repository::ConductorRepository::save_work_item`])
+    /// only succeed against the version they read.
+    #[serde(default)]
+    pub version: i64,
+    /// The row as last read from or written to storage: the common ancestor
+    /// for a three-way merge when a conditional write loses a race.  Never
+    /// serialized.
+    #[serde(skip)]
+    pub(crate) concurrency_base: Option<ConcurrencyBase>,
 }
+
+/// Snapshot of a stored work item, kept alongside a working copy so a
+/// conflicting write can be merged against what the writer originally saw.
+#[derive(Clone)]
+pub struct ConcurrencyBase(std::sync::Arc<WorkItem>);
+
+impl std::fmt::Debug for ConcurrencyBase {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "ConcurrencyBase(version {})", self.0.version)
+    }
+}
+
+/// A conditional work-item write found a newer stored version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkItemVersionConflict {
+    pub id: Uuid,
+    pub expected_version: i64,
+    pub actual_version: Option<i64>,
+}
+
+impl std::fmt::Display for WorkItemVersionConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.actual_version {
+            Some(actual) => write!(
+                formatter,
+                "work item {} changed concurrently: expected version {}, stored version {}",
+                self.id, self.expected_version, actual
+            ),
+            None => write!(
+                formatter,
+                "work item {} changed concurrently: expected version {}",
+                self.id, self.expected_version
+            ),
+        }
+    }
+}
+
+impl std::error::Error for WorkItemVersionConflict {}
 
 #[derive(Clone, Debug, Default)]
 pub struct WorkItemListFilter {
@@ -541,7 +595,232 @@ impl WorkItem {
             last_policy: json!({}),
             created_at: now,
             updated_at: now,
+            version: 0,
+            concurrency_base: None,
         }
+    }
+
+    /// Record the current state as the version this copy was read at.
+    /// Storage calls this on every read and after every successful write.
+    pub fn capture_concurrency_base(&mut self) {
+        let mut snapshot = self.clone();
+        snapshot.concurrency_base = None;
+        self.concurrency_base = Some(ConcurrencyBase(std::sync::Arc::new(snapshot)));
+    }
+
+    /// The stored state this copy was read at, if known.
+    pub fn concurrency_base(&self) -> Option<&WorkItem> {
+        self.concurrency_base.as_ref().map(|base| base.0.as_ref())
+    }
+
+    /// Three-way merge of a working copy (`local`) onto the current stored
+    /// row (`fresh`), using `base` (the row `local` was read at) as the
+    /// common ancestor.
+    ///
+    /// A field changed only by one side takes that side's value.  When both
+    /// sides changed a field to different values:
+    /// - control and scope fields (status, approval, override, stage,
+    ///   rollout, schedule, title, plan keys, ...) keep `fresh`, so an admin
+    ///   hold, abort or de-approval that committed first is never undone by a
+    ///   stale copy;
+    /// - execution evidence (progress, start/finish times, last execution
+    ///   and policy) keeps `local`, because only the executor writes it;
+    /// - validated stages and notes combine both sides' additions.
+    ///
+    /// The result carries `fresh`'s version and has `fresh` as its base, so
+    /// it can be written conditionally against the current row.
+    pub fn merge_concurrent_update(
+        base: &WorkItem,
+        fresh: &WorkItem,
+        local: &WorkItem,
+    ) -> WorkItem {
+        fn pick<T: PartialEq + Clone>(base: &T, fresh: &T, local: &T, local_wins: bool) -> T {
+            if local == base || local == fresh {
+                fresh.clone()
+            } else if fresh == base || local_wins {
+                local.clone()
+            } else {
+                fresh.clone()
+            }
+        }
+        fn pick_json(base: &Value, fresh: &Value, local: &Value) -> Value {
+            match (base, fresh, local) {
+                (Value::Object(base), Value::Object(fresh), Value::Object(local)) => {
+                    let keys = base
+                        .keys()
+                        .chain(fresh.keys())
+                        .chain(local.keys())
+                        .cloned()
+                        .collect::<BTreeSet<_>>();
+                    let mut merged = serde_json::Map::new();
+                    for key in keys {
+                        let value =
+                            pick(&base.get(&key), &fresh.get(&key), &local.get(&key), false);
+                        if let Some(value) = value {
+                            merged.insert(key, value.clone());
+                        }
+                    }
+                    Value::Object(merged)
+                }
+                _ => pick(base, fresh, local, false),
+            }
+        }
+
+        let mut merged = fresh.clone();
+        merged.dedupe_key = pick(
+            &base.dedupe_key,
+            &fresh.dedupe_key,
+            &local.dedupe_key,
+            false,
+        );
+        merged.title = pick(&base.title, &fresh.title, &local.title, false);
+        merged.summary = pick(&base.summary, &fresh.summary, &local.summary, false);
+        merged.target_service = pick(
+            &base.target_service,
+            &fresh.target_service,
+            &local.target_service,
+            false,
+        );
+        merged.delivery_stage = pick(
+            &base.delivery_stage,
+            &fresh.delivery_stage,
+            &local.delivery_stage,
+            false,
+        );
+        merged.rollout_strategy = pick(
+            &base.rollout_strategy,
+            &fresh.rollout_strategy,
+            &local.rollout_strategy,
+            false,
+        );
+        merged.status = pick(&base.status, &fresh.status, &local.status, false);
+        merged.priority = pick(&base.priority, &fresh.priority, &local.priority, false);
+        merged.admin_override = pick(
+            &base.admin_override,
+            &fresh.admin_override,
+            &local.admin_override,
+            false,
+        );
+        merged.execution_approved = pick(
+            &base.execution_approved,
+            &fresh.execution_approved,
+            &local.execution_approved,
+            false,
+        );
+        merged.verification_required = pick(
+            &base.verification_required,
+            &fresh.verification_required,
+            &local.verification_required,
+            false,
+        );
+        merged.source = pick(&base.source, &fresh.source, &local.source, false);
+        merged.tags = pick(&base.tags, &fresh.tags, &local.tags, false);
+        merged.plan = pick_json(&base.plan, &fresh.plan, &local.plan);
+        merged.approval_metadata = pick_json(
+            &base.approval_metadata,
+            &fresh.approval_metadata,
+            &local.approval_metadata,
+        );
+        merged.depends_on = pick(
+            &base.depends_on,
+            &fresh.depends_on,
+            &local.depends_on,
+            false,
+        );
+        merged.scheduled_for = pick(
+            &base.scheduled_for,
+            &fresh.scheduled_for,
+            &local.scheduled_for,
+            false,
+        );
+        merged.claimed_by = pick(
+            &base.claimed_by,
+            &fresh.claimed_by,
+            &local.claimed_by,
+            false,
+        );
+        merged.claim_expires_at = pick(
+            &base.claim_expires_at,
+            &fresh.claim_expires_at,
+            &local.claim_expires_at,
+            false,
+        );
+        merged.claim_token = pick(
+            &base.claim_token,
+            &fresh.claim_token,
+            &local.claim_token,
+            false,
+        );
+        merged.progress_pct = pick(
+            &base.progress_pct,
+            &fresh.progress_pct,
+            &local.progress_pct,
+            true,
+        );
+        merged.started_at = pick(&base.started_at, &fresh.started_at, &local.started_at, true);
+        merged.finished_at = pick(
+            &base.finished_at,
+            &fresh.finished_at,
+            &local.finished_at,
+            true,
+        );
+        merged.last_execution_id = pick(
+            &base.last_execution_id,
+            &fresh.last_execution_id,
+            &local.last_execution_id,
+            true,
+        );
+        merged.last_policy = pick(
+            &base.last_policy,
+            &fresh.last_policy,
+            &local.last_policy,
+            true,
+        );
+
+        // Stages: apply local additions and removals to the fresh set.
+        let added = local
+            .validated_stages
+            .iter()
+            .filter(|stage| !base.validated_stages.contains(stage));
+        let removed = base
+            .validated_stages
+            .iter()
+            .filter(|stage| !local.validated_stages.contains(stage))
+            .collect::<Vec<_>>();
+        merged.validated_stages = unique_delivery_stages(
+            fresh
+                .validated_stages
+                .iter()
+                .chain(added)
+                .filter(|stage| !removed.contains(stage))
+                .copied()
+                .collect(),
+        );
+
+        // Notes are append-only: keep the fresh history and append the notes
+        // this copy added since its base.
+        let local_additions: Vec<&String> = if local.notes.starts_with(&base.notes) {
+            local.notes[base.notes.len()..].iter().collect()
+        } else {
+            local
+                .notes
+                .iter()
+                .filter(|note| !base.notes.contains(note))
+                .collect()
+        };
+        for note in local_additions {
+            if !merged.notes.contains(note) {
+                merged.notes.push(note.clone());
+            }
+        }
+
+        merged.updated_at = fresh.updated_at.max(local.updated_at);
+        merged.version = fresh.version;
+        merged.concurrency_base = None;
+        let mut snapshot = fresh.clone();
+        snapshot.concurrency_base = None;
+        merged.concurrency_base = Some(ConcurrencyBase(std::sync::Arc::new(snapshot)));
+        merged
     }
 
     pub fn apply_patch(&mut self, patch: WorkItemPatch) {
@@ -1668,5 +1947,116 @@ pub fn topology_from_services(services: &[ServiceSnapshot]) -> TopologyGraph {
     TopologyGraph {
         services: services.to_vec(),
         edges,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item() -> WorkItem {
+        let mut item = WorkItem::from_new(NewWorkItem {
+            dedupe_key: Some("merge:fixture".to_string()),
+            title: "Merge fixture".to_string(),
+            summary: "Fixture".to_string(),
+            target_service: Some("gail".to_string()),
+            delivery_stage: Some(DeliveryStage::Development),
+            validated_stages: Vec::new(),
+            rollout_strategy: None,
+            status: Some(WorkStatus::InOperation),
+            priority: Some(50),
+            progress_pct: Some(5),
+            admin_override: false,
+            execution_approved: true,
+            verification_required: Some(true),
+            tags: Vec::new(),
+            plan: json!({"action": "fixture"}),
+            depends_on: Vec::new(),
+            source: Some("test".to_string()),
+            scheduled_for: None,
+        });
+        item.notes.push("started".to_string());
+        item.version = 4;
+        item
+    }
+
+    #[test]
+    fn merge_keeps_concurrent_control_changes_over_a_stale_copy() {
+        let base = item();
+        let mut fresh = base.clone();
+        fresh.status = WorkStatus::OnHold;
+        fresh.execution_approved = false;
+        fresh.notes.push("admin hold".to_string());
+        fresh.version = 5;
+
+        let mut local = base.clone();
+        local.status = WorkStatus::Planned;
+        local.delivery_stage = DeliveryStage::Testing;
+        local.validated_stages = vec![DeliveryStage::Development];
+        local.progress_pct = 17;
+        local.plan["release_candidate"] = json!({"commit": "abc"});
+        local.notes.push("validated development".to_string());
+
+        let merged = WorkItem::merge_concurrent_update(&base, &fresh, &local);
+        assert_eq!(merged.status, WorkStatus::OnHold);
+        assert!(!merged.execution_approved);
+        assert_eq!(
+            merged.delivery_stage,
+            DeliveryStage::Testing,
+            "only local changed it"
+        );
+        assert_eq!(merged.validated_stages, vec![DeliveryStage::Development]);
+        assert_eq!(merged.progress_pct, 17);
+        assert_eq!(merged.plan["release_candidate"], json!({"commit": "abc"}));
+        assert_eq!(merged.plan["action"], json!("fixture"));
+        assert_eq!(
+            merged.notes,
+            vec![
+                "started".to_string(),
+                "admin hold".to_string(),
+                "validated development".to_string()
+            ]
+        );
+        assert_eq!(merged.version, 5);
+        assert_eq!(merged.concurrency_base().map(|base| base.version), Some(5));
+    }
+
+    #[test]
+    fn merge_takes_local_changes_when_fresh_left_them_alone() {
+        let base = item();
+        let mut fresh = base.clone();
+        fresh.title = "Refreshed by planner".to_string();
+        fresh.version = 5;
+        let mut local = base.clone();
+        local.status = WorkStatus::Failure;
+        local.finished_at = Some(now_utc());
+
+        let merged = WorkItem::merge_concurrent_update(&base, &fresh, &local);
+        assert_eq!(merged.title, "Refreshed by planner");
+        assert_eq!(merged.status, WorkStatus::Failure);
+        assert!(merged.finished_at.is_some());
+    }
+
+    #[test]
+    fn merge_combines_validated_stage_additions_and_removals() {
+        let mut base = item();
+        base.validated_stages = vec![DeliveryStage::Development];
+        let mut fresh = base.clone();
+        fresh.validated_stages = vec![DeliveryStage::Development, DeliveryStage::Testing];
+        let mut local = base.clone();
+        local.validated_stages = vec![];
+        let merged = WorkItem::merge_concurrent_update(&base, &fresh, &local);
+        assert_eq!(merged.validated_stages, vec![DeliveryStage::Testing]);
+    }
+
+    #[test]
+    fn version_and_base_are_not_part_of_the_snapshot_json_base() {
+        let mut item = item();
+        item.capture_concurrency_base();
+        let value = serde_json::to_value(&item).expect("json");
+        assert_eq!(value["version"], json!(4));
+        assert!(value.get("concurrency_base").is_none());
+        let decoded: WorkItem = serde_json::from_value(value).expect("decode");
+        assert!(decoded.concurrency_base().is_none());
     }
 }

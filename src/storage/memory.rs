@@ -11,10 +11,17 @@ use crate::{
         ConductorEvent, DiscoveryRun, FindingEvidence, FindingProvenance, FindingRecord,
         ImprovementCycle, MaintenanceObservation, RepositorySnapshot, ResearchProject,
         ServiceMetricSample, ServiceSnapshot, TraceabilityLink, WorkExecution, WorkItem,
-        WorkItemListFilter, WorkItemListPage, WorkItemPatch,
+        WorkItemListFilter, WorkItemListPage, WorkItemPatch, WorkItemVersionConflict,
     },
     repository::ConductorRepository,
 };
+
+/// Record a stored change: bump the row version and refresh the snapshot
+/// that reads hand out as their concurrency base.
+fn stamp_stored_work_item(item: &mut WorkItem, version: i64) {
+    item.version = version;
+    item.capture_concurrency_base();
+}
 
 #[derive(Default)]
 pub struct MemoryRepository {
@@ -208,8 +215,29 @@ impl ConductorRepository for MemoryRepository {
     }
 
     async fn upsert_work_item(&self, item: &WorkItem) -> Result<()> {
-        self.work_items.write().await.insert(item.id, item.clone());
+        let mut guard = self.work_items.write().await;
+        let version = guard
+            .get(&item.id)
+            .map_or(item.version, |existing| existing.version)
+            + 1;
+        let mut stored = item.clone();
+        stamp_stored_work_item(&mut stored, version);
+        guard.insert(item.id, stored);
         Ok(())
+    }
+
+    async fn compare_and_swap_work_item(&self, item: &WorkItem) -> Result<Option<i64>> {
+        let mut guard = self.work_items.write().await;
+        if let Some(existing) = guard.get(&item.id)
+            && existing.version != item.version
+        {
+            return Ok(None);
+        }
+        let version = item.version + 1;
+        let mut stored = item.clone();
+        stamp_stored_work_item(&mut stored, version);
+        guard.insert(item.id, stored);
+        Ok(Some(version))
     }
 
     async fn list_work_items(&self) -> Result<Vec<WorkItem>> {
@@ -258,7 +286,19 @@ impl ConductorRepository for MemoryRepository {
     async fn patch_work_item(&self, id: Uuid, patch: WorkItemPatch) -> Result<Option<WorkItem>> {
         let mut guard = self.work_items.write().await;
         if let Some(item) = guard.get_mut(&id) {
+            if let Some(expected_version) = patch.expected_version
+                && expected_version != item.version
+            {
+                return Err(WorkItemVersionConflict {
+                    id,
+                    expected_version,
+                    actual_version: Some(item.version),
+                }
+                .into());
+            }
             item.apply_patch(patch);
+            let version = item.version + 1;
+            stamp_stored_work_item(item, version);
             return Ok(Some(item.clone()));
         }
         Ok(None)
@@ -346,6 +386,8 @@ impl ConductorRepository for MemoryRepository {
                 item.claim_expires_at = Some(expires_at);
                 item.claim_token = Some(Uuid::new_v4());
                 item.updated_at = now;
+                let version = item.version + 1;
+                stamp_stored_work_item(item, version);
                 claimed.push(item.clone());
             }
         }
@@ -382,6 +424,8 @@ impl ConductorRepository for MemoryRepository {
         }
         if force_schedule && !matches!(item.status, crate::models::WorkStatus::Scheduled) {
             item.status = crate::models::WorkStatus::Scheduled;
+            let version = item.version + 1;
+            stamp_stored_work_item(item, version);
         }
         if item
             .claim_expires_at
@@ -393,6 +437,8 @@ impl ConductorRepository for MemoryRepository {
         item.claim_expires_at = Some(now + ChronoDuration::seconds(claim_ttl_seconds as i64));
         item.claim_token = Some(Uuid::new_v4());
         item.updated_at = now;
+        let version = item.version + 1;
+        stamp_stored_work_item(item, version);
         Ok(Some(item.clone()))
     }
 
@@ -405,6 +451,8 @@ impl ConductorRepository for MemoryRepository {
             return Ok(false);
         }
         item.clear_claim();
+        let version = item.version + 1;
+        stamp_stored_work_item(item, version);
         Ok(true)
     }
 
@@ -561,5 +609,189 @@ impl ConductorRepository for MemoryRepository {
             .values()
             .find(|project| project.slug == slug)
             .cloned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Optimistic-concurrency behaviour of the work-item store
+    //! (CONDUCTOR-G05).  The Postgres repository implements the same
+    //! contract; `postgres.rs` has the matching database-backed test.
+    use super::*;
+    use crate::models::{DeliveryStage, NewWorkItem, WorkStatus};
+    use serde_json::json;
+
+    fn new_item() -> WorkItem {
+        WorkItem::from_new(NewWorkItem {
+            dedupe_key: Some("concurrency:item".to_string()),
+            title: "Concurrency fixture".to_string(),
+            summary: "Fixture".to_string(),
+            target_service: Some("gail".to_string()),
+            delivery_stage: Some(DeliveryStage::Development),
+            validated_stages: Vec::new(),
+            rollout_strategy: None,
+            status: Some(WorkStatus::Scheduled),
+            priority: Some(50),
+            progress_pct: Some(0),
+            admin_override: false,
+            execution_approved: true,
+            verification_required: Some(true),
+            tags: Vec::new(),
+            plan: json!({"action": "fixture"}),
+            depends_on: Vec::new(),
+            source: Some("test".to_string()),
+            scheduled_for: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn every_write_bumps_the_version() {
+        let repository = MemoryRepository::new();
+        let item = new_item();
+        repository.upsert_work_item(&item).await.expect("insert");
+        let stored = repository.get_work_item(item.id).await.unwrap().unwrap();
+        assert_eq!(stored.version, 1);
+
+        let patched = repository
+            .patch_work_item(
+                item.id,
+                WorkItemPatch {
+                    priority: Some(60),
+                    ..WorkItemPatch::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(patched.version, 2);
+
+        let claimed = repository
+            .claim_work_item_for_execution(item.id, crate::models::now_utc(), "test", 60, false, 1)
+            .await
+            .unwrap()
+            .expect("claim");
+        assert_eq!(claimed.version, 3);
+        assert!(
+            repository
+                .release_work_item_claim(item.id, claimed.claim_token.unwrap())
+                .await
+                .unwrap()
+        );
+        let released = repository.get_work_item(item.id).await.unwrap().unwrap();
+        assert_eq!(released.version, 4);
+    }
+
+    #[tokio::test]
+    async fn compare_and_swap_refuses_a_stale_copy() {
+        let repository = MemoryRepository::new();
+        let item = new_item();
+        repository.upsert_work_item(&item).await.expect("insert");
+        let stale = repository.get_work_item(item.id).await.unwrap().unwrap();
+        repository
+            .patch_work_item(
+                item.id,
+                WorkItemPatch {
+                    status: Some(WorkStatus::OnHold),
+                    ..WorkItemPatch::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut overwrite = stale.clone();
+        overwrite.status = WorkStatus::Success;
+        assert_eq!(
+            repository
+                .compare_and_swap_work_item(&overwrite)
+                .await
+                .unwrap(),
+            None
+        );
+        let stored = repository.get_work_item(item.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, WorkStatus::OnHold);
+    }
+
+    /// The lost-update bug: a long-running writer saved its stale copy over
+    /// an admin hold.  save_work_item merges instead, keeping the hold and
+    /// the writer's own progress.
+    #[tokio::test]
+    async fn save_merges_a_stale_copy_without_undoing_an_admin_hold() {
+        let repository = MemoryRepository::new();
+        let item = new_item();
+        repository.upsert_work_item(&item).await.expect("insert");
+        let mut executor_copy = repository.get_work_item(item.id).await.unwrap().unwrap();
+        executor_copy.status = WorkStatus::InOperation;
+        repository
+            .save_work_item(&mut executor_copy)
+            .await
+            .expect("start");
+
+        // Admin hold lands while the executor keeps working on its copy.
+        repository
+            .patch_work_item(
+                item.id,
+                WorkItemPatch {
+                    status: Some(WorkStatus::OnHold),
+                    execution_approved: Some(false),
+                    note: Some("admin hold".to_string()),
+                    ..WorkItemPatch::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        executor_copy.status = WorkStatus::Success;
+        executor_copy.execution_approved = true;
+        executor_copy.progress_pct = 100;
+        executor_copy.notes.push("executor finished".to_string());
+        repository
+            .save_work_item(&mut executor_copy)
+            .await
+            .expect("merged save");
+
+        let stored = repository.get_work_item(item.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, WorkStatus::OnHold, "admin hold kept");
+        assert!(!stored.execution_approved, "de-approval kept");
+        assert_eq!(stored.progress_pct, 100, "executor evidence kept");
+        assert!(stored.notes.iter().any(|note| note.ends_with("admin hold")));
+        assert!(stored.notes.iter().any(|note| note == "executor finished"));
+        assert_eq!(executor_copy.version, stored.version);
+        assert_eq!(executor_copy.status, WorkStatus::OnHold);
+    }
+
+    #[tokio::test]
+    async fn patch_with_a_stale_expected_version_is_refused() {
+        let repository = MemoryRepository::new();
+        let item = new_item();
+        repository.upsert_work_item(&item).await.expect("insert");
+        let error = repository
+            .patch_work_item(
+                item.id,
+                WorkItemPatch {
+                    execution_approved: Some(true),
+                    expected_version: Some(0),
+                    ..WorkItemPatch::default()
+                },
+            )
+            .await
+            .expect_err("stale version");
+        let conflict = error
+            .downcast_ref::<WorkItemVersionConflict>()
+            .expect("typed conflict");
+        assert_eq!(conflict.actual_version, Some(1));
+
+        let patched = repository
+            .patch_work_item(
+                item.id,
+                WorkItemPatch {
+                    priority: Some(70),
+                    expected_version: Some(1),
+                    ..WorkItemPatch::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(patched.priority, 70);
     }
 }

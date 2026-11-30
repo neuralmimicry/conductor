@@ -42,6 +42,11 @@ impl ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(value: anyhow::Error) -> Self {
+        // A lost optimistic-concurrency race is the client's to resolve
+        // (re-read and retry), not a server fault.
+        if let Some(conflict) = value.downcast_ref::<crate::models::WorkItemVersionConflict>() {
+            return Self::conflict(conflict.to_string());
+        }
         Self::internal(value.to_string())
     }
 }

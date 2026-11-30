@@ -131,6 +131,7 @@ does not persist a verdict, change approval state, or create an execution.
 - `repository_snapshots` now hold the SCM and local-estate inventory that planning and future findings will build on.
 - `findings`, `finding_evidence`, and `finding_provenance` now bridge raw inventory/probe state and queued work items with evidence-backed analysis records.
 - `work_items` now include short-lived execution claims plus delivery-stage, validated-stage, and rollout metadata.
+- `work_items` carry a `version` that every write bumps. Long-running writers (AI approval, executor) write conditionally and merge on conflict, so a stale copy can no longer undo an admin hold, abort or de-approval. `PATCH /api/v1/work-items/{id}` accepts an optional `expected_version` and returns `409 Conflict` when the item changed since it was read.
 - `work_executions` now record the attempted delivery stage and rollout strategy for auditability and DORA reporting.
 - `traceability_links` now act as the shared substrate for manual external references, native Atlassian links, and sync metadata.
 - `data/` is reserved for any local persistent artifacts Conductor may emit in later iterations.

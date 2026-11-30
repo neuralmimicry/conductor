@@ -175,7 +175,7 @@ pub async fn run(
     item.finished_at = Some(now_utc());
     item.updated_at = now_utc();
     item.notes.push("Evidence-based RCA completed. Linked resolution activities require independent acceptance; root cause is not automatically confirmed by a model.".into());
-    service.repository.upsert_work_item(&item).await?;
+    service.repository.save_work_item(&mut item).await?;
     let mut event = crate::models::ConductorEvent::new(
         "host_recovery.rca_completed",
         format!("Reset RCA completed for {host}; recurrence work tracked"),
@@ -249,7 +249,7 @@ pub async fn reconcile(repository: &dyn ConductorRepository, mut item: WorkItem)
     item.plan["review_complete"] = json!(true);
     item.updated_at = now_utc();
     item.notes.push("All linked resolution activities passed their separate acceptance; reset review closed without inventing a root-cause claim.".into());
-    repository.upsert_work_item(&item).await
+    repository.save_work_item(&mut item).await
 }
 
 #[cfg(test)]
