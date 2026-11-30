@@ -536,7 +536,7 @@ async fn upsert_catalogue_gap(
                 gap.id
             ));
         }
-        repository.upsert_work_item(&updated).await?;
+        repository.save_work_item(&mut updated).await?;
         return Ok(());
     }
 
@@ -714,7 +714,7 @@ async fn upsert_recommendation(
         updated.status,
         WorkStatus::Planned | WorkStatus::Scheduled | WorkStatus::OnHold
     );
-    repository.upsert_work_item(&updated).await?;
+    repository.save_work_item(&mut updated).await?;
     Ok(queued)
 }
 

@@ -95,6 +95,14 @@ Conductor stores eleven primary entities:
 
 The `traceability_links` table extends that audit trail across Jira, Confluence, Refiner build/workspace/requirements records, Tracey runtime and rollback signals, Continuum-backed fleet and per-agent state, incidents, compromise posture, deep-dive state, and rollout records without conflating live topology with queued work.
 
+Work items use optimistic concurrency (migration `0016_work_item_version.sql`). Every write bumps `work_items.version`. `ConductorRepository::save_work_item` writes only against the version the caller read; when another writer committed first, it re-reads the row and merges three-way against the copy's original read (`WorkItem::merge_concurrent_update`):
+
+- control and scope fields (status, approval, override, stage, rollout, schedule, title, plan keys) keep the concurrent value when both sides changed them;
+- execution evidence (progress, timestamps, last execution and policy) keeps the executor's value;
+- validated stages and notes combine both sides.
+
+Admin `PATCH` re-applies the patch to a fresh read until it lands, and refuses a stale `expected_version` with 409. The AI approval cycle re-reads each item after Gail answers and discards the verdict if the item no longer awaits review, gained an admin override, or its reviewed content changed (event `approval.discarded`). The executor checks the merged item before its final transition: an item put on hold or de-approved during the run keeps the operator's status, approval and stage, with the validated stage recorded as evidence; an aborted item stops polling Refiner and its execution is recorded as cancelled.
+
 The estate traceability graph is intentionally derived from the existing persistence model at read time. Conductor does not maintain a second graph-specific table for the same correlations.
 
 ## Delivery Model

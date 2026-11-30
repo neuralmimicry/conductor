@@ -178,6 +178,7 @@ docker run --rm -p 8091:8091 \
 4. Trigger discovery or planning on demand when upstream state changes.
 5. Review typed findings through the API before approving or reprioritising downstream work.
 6. Reprioritize, schedule, or override planner-generated work items.
+   - Edits are safe while the loops run: a hold (`status: on_hold`), abort (`status: aborted`) or de-approval (`execution_approved: false`) made during an AI review or an execution is never overwritten by that review or execution. Send `expected_version` (from the item you read) to make the edit fail with 409 instead of applying to a newer state.
 7. Use `execution.dry_run` for preview-only validation and `execution.emergency_stop` for immediate execution halt.
 8. Promote work through `development`, `testing`, `integration`, `integration_testing`, `uat`, and `production` instead of treating execution as a single undifferentiated step.
 9. Keep production work on `canary` or `red_green`; `direct` production rollout is blocked by policy.
@@ -205,6 +206,17 @@ Run these checks before shipping changes:
 cargo fmt
 cargo check
 cargo test
+```
+
+The Postgres-backed storage tests (`storage::postgres::tests`) run only when `CONDUCTOR_TEST_DATABASE_URL` points at a disposable database; they apply every migration first. For example:
+
+```bash
+podman run -d --rm --name conductor-test-pg --network host \
+  -e POSTGRES_PASSWORD=conductor-test -e POSTGRES_DB=conductor \
+  docker.io/library/postgres:16-alpine -c port=55432 -c listen_addresses=127.0.0.1
+CONDUCTOR_TEST_DATABASE_URL=postgres://postgres:conductor-test@127.0.0.1:55432/conductor \
+  cargo test storage::
+podman stop conductor-test-pg
 ```
 
 For a live local verification after startup:

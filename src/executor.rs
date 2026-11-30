@@ -459,7 +459,7 @@ async fn dispatch_claimed_work_item_inner(
             message
         ));
         repository.upsert_work_execution(&execution).await?;
-        repository.upsert_work_item(item).await?;
+        repository.save_work_item(item).await?;
         emit_execution_event(
             event_callback,
             "execution.blocked",
@@ -512,7 +512,7 @@ async fn dispatch_claimed_work_item_inner(
         ));
         item.touch_execution(execution.id, execution.policy.clone());
         repository.upsert_work_execution(&execution).await?;
-        repository.upsert_work_item(item).await?;
+        repository.save_work_item(item).await?;
         emit_execution_event(
             event_callback,
             "execution.verification",
@@ -582,7 +582,7 @@ async fn dispatch_claimed_work_item_inner(
             message
         ));
         repository.upsert_work_execution(&execution).await?;
-        repository.upsert_work_item(item).await?;
+        repository.save_work_item(item).await?;
         emit_execution_event(
             event_callback,
             "execution.blocked",
@@ -605,7 +605,7 @@ async fn dispatch_claimed_work_item_inner(
     if item.delivery_stage.is_release_gate() {
         item.status = WorkStatus::InOperation;
         execution.mark_status(ExecutionStatus::Verifying);
-        repository.upsert_work_item(item).await?;
+        repository.save_work_item(item).await?;
         repository.upsert_work_execution(&execution).await?;
         let result = crate::release::execute_release_stage(
             repository,
@@ -622,7 +622,14 @@ async fn dispatch_claimed_work_item_inner(
                 execution.mark_status(ExecutionStatus::Success);
                 let stage = item.delivery_stage;
                 item.mark_stage_validated(stage);
-                if stage == DeliveryStage::Uat {
+                if let Some(reason) = operator_interruption(item) {
+                    item.notes.push(format!(
+                        "{} Conductor verified {} delivery, but the item was {} during the run; its status, approval and stage are left as the operator set them",
+                        crate::models::now_utc().to_rfc3339(),
+                        stage.as_str(),
+                        reason
+                    ));
+                } else if stage == DeliveryStage::Uat {
                     item.delivery_stage = DeliveryStage::Production;
                     item.rollout_strategy =
                         RolloutStrategy::default_for_stage(DeliveryStage::Production);
@@ -635,7 +642,7 @@ async fn dispatch_claimed_work_item_inner(
                     item.finished_at = Some(crate::models::now_utc());
                 }
                 repository.upsert_work_execution(&execution).await?;
-                repository.upsert_work_item(item).await?;
+                repository.save_work_item(item).await?;
                 emit_execution_event(
                     event_callback,
                     "execution.qualified_release",
@@ -676,7 +683,7 @@ async fn dispatch_claimed_work_item_inner(
     // leave the execution invisible and permanently consume capacity.
     execution.mark_status(ExecutionStatus::Planning);
     repository.upsert_work_execution(&execution).await?;
-    repository.upsert_work_item(item).await?;
+    repository.save_work_item(item).await?;
     emit_execution_event(
         event_callback,
         "execution.started",
@@ -820,7 +827,7 @@ async fn dispatch_claimed_work_item_inner(
     repository.upsert_work_execution(&execution).await?;
 
     item.progress_pct = 20;
-    repository.upsert_work_item(item).await?;
+    repository.save_work_item(item).await?;
     emit_execution_event(
         event_callback,
         "execution.planning_submitted",
@@ -941,7 +948,7 @@ async fn dispatch_claimed_work_item_inner(
         crate::models::now_utc().to_rfc3339(),
         refiner_job_id
     ));
-    repository.upsert_work_item(item).await?;
+    repository.save_work_item(item).await?;
 
     let terminal = match poll_refiner_job(
         &client,
@@ -1003,7 +1010,7 @@ async fn dispatch_claimed_work_item_inner(
         serde_json::to_value(&independent_validation).unwrap_or_else(|_| json!({})),
     );
     repository.upsert_work_execution(&execution).await?;
-    repository.upsert_work_item(item).await?;
+    repository.save_work_item(item).await?;
     emit_execution_event(
         event_callback,
         "execution.independent_validation",
@@ -1112,7 +1119,7 @@ async fn dispatch_claimed_work_item_inner(
     });
     execution.verification = verification.clone();
     repository.upsert_work_execution(&execution).await?;
-    repository.upsert_work_item(item).await?;
+    repository.save_work_item(item).await?;
     if rollback.get("attempted").and_then(Value::as_bool) == Some(true) {
         item.notes.push(format!(
             "{} automatic protected-target rollback {}",
@@ -1157,7 +1164,7 @@ async fn dispatch_claimed_work_item_inner(
         execution.mark_status(ExecutionStatus::Success);
         item.mark_stage_validated(current_stage);
         repository.upsert_work_execution(&execution).await?;
-        repository.upsert_work_item(item).await?;
+        repository.save_work_item(item).await?;
         emit_execution_event(
             event_callback,
             "execution.verification",
@@ -1167,7 +1174,15 @@ async fn dispatch_claimed_work_item_inner(
             Some("success"),
             verification.clone(),
         );
-        if config.delivery.auto_advance {
+        if let Some(reason) = operator_interruption(item) {
+            item.notes.push(format!(
+                "{} Refiner job {} validated {}, but the item was {} during the run; its status, approval and stage are left as the operator set them",
+                crate::models::now_utc().to_rfc3339(),
+                refiner_job_id,
+                current_stage.as_str(),
+                reason
+            ));
+        } else if config.delivery.auto_advance {
             if let Some(next_stage) = current_stage.next() {
                 item.delivery_stage = next_stage;
                 item.rollout_strategy = RolloutStrategy::default_for_stage(next_stage);
@@ -1182,7 +1197,7 @@ async fn dispatch_claimed_work_item_inner(
                     next_stage.as_str()
                 ));
                 repository.upsert_work_execution(&execution).await?;
-                repository.upsert_work_item(item).await?;
+                repository.save_work_item(item).await?;
                 emit_execution_event(
                     event_callback,
                     "execution.stage_promoted",
@@ -1250,7 +1265,9 @@ async fn dispatch_claimed_work_item_inner(
             .unwrap_or_else(|| "verification failed".to_string());
         execution.error = Some(failure_reason.clone());
         execution.mark_status(ExecutionStatus::Failure);
-        item.status = WorkStatus::Failure;
+        if operator_interruption(item).is_none() {
+            item.status = WorkStatus::Failure;
+        }
         item.finished_at = Some(crate::models::now_utc());
         item.notes.push(format!(
             "{} Refiner job {} failed verification: {}",
@@ -1259,7 +1276,7 @@ async fn dispatch_claimed_work_item_inner(
             failure_reason
         ));
         repository.upsert_work_execution(&execution).await?;
-        repository.upsert_work_item(item).await?;
+        repository.save_work_item(item).await?;
         emit_execution_event(
             event_callback,
             "execution.verification",
@@ -1273,7 +1290,7 @@ async fn dispatch_claimed_work_item_inner(
 
     item.touch_execution(execution.id, execution.policy.clone());
     repository.upsert_work_execution(&execution).await?;
-    repository.upsert_work_item(item).await?;
+    repository.save_work_item(item).await?;
     Ok(execution)
 }
 
@@ -1722,7 +1739,7 @@ async fn preview_work_item_execution(
         item.status = WorkStatus::OnHold;
         item.touch_execution(execution.id, policy);
         repository.upsert_work_execution(&execution).await?;
-        repository.upsert_work_item(&item).await?;
+        repository.save_work_item(&mut item).await?;
         return Ok(execution);
     }
 
@@ -1763,7 +1780,7 @@ async fn preview_work_item_execution(
         execution.mark_status(ExecutionStatus::Blocked);
         item.status = WorkStatus::OnHold;
         repository.upsert_work_execution(&execution).await?;
-        repository.upsert_work_item(&item).await?;
+        repository.save_work_item(&mut item).await?;
         return Ok(execution);
     }
 
@@ -1794,7 +1811,7 @@ async fn preview_work_item_execution(
         crate::models::now_utc().to_rfc3339()
     ));
     repository.upsert_work_execution(&execution).await?;
-    repository.upsert_work_item(&item).await?;
+    repository.save_work_item(&mut item).await?;
     emit_execution_event(
         event_callback,
         "execution.dry_run",
@@ -1816,8 +1833,18 @@ async fn finalize_execution_failure(
 ) -> Result<WorkExecution> {
     let message = message.into();
     execution.error = Some(message.clone());
-    execution.mark_status(ExecutionStatus::Failure);
-    item.status = WorkStatus::Failure;
+    match operator_interruption(item) {
+        // An operator abort ends the execution; record it as cancelled and
+        // leave the item as the operator set it.
+        Some(_) if item.status == WorkStatus::Aborted => {
+            execution.mark_status(ExecutionStatus::Cancelled);
+        }
+        Some(_) => execution.mark_status(ExecutionStatus::Failure),
+        None => {
+            execution.mark_status(ExecutionStatus::Failure);
+            item.status = WorkStatus::Failure;
+        }
+    }
     if item.started_at.is_none() {
         item.started_at = Some(crate::models::now_utc());
     }
@@ -1829,7 +1856,7 @@ async fn finalize_execution_failure(
     ));
     item.touch_execution(execution.id, execution.policy.clone());
     repository.upsert_work_execution(execution).await?;
-    repository.upsert_work_item(item).await?;
+    repository.save_work_item(item).await?;
     emit_execution_event(
         event_callback,
         "execution.failed",
@@ -1843,6 +1870,23 @@ async fn finalize_execution_failure(
         }),
     );
     Ok(execution.clone())
+}
+
+/// Why the item no longer belongs to the running execution, if it does not.
+///
+/// While an execution runs, the executor's copy is saved with
+/// [`ConductorRepository::save_work_item`], which merges changes made by
+/// others.  When an operator put the item on hold, aborted it or withdrew its
+/// approval in the meantime, the executor still records its evidence
+/// (validated stage, notes, last execution) but must not overwrite that
+/// decision with its own status, approval or stage transition.
+fn operator_interruption(item: &WorkItem) -> Option<&'static str> {
+    match item.status {
+        WorkStatus::OnHold => Some("put on hold"),
+        WorkStatus::Aborted => Some("aborted"),
+        _ if !item.execution_approved => Some("de-approved"),
+        _ => None,
+    }
 }
 
 fn execution_instance_id(config: &ConductorConfig) -> &str {
@@ -2904,7 +2948,7 @@ async fn poll_refiner_job(
             // persistence cannot race the execution foreign-key insert, and
             // so a restart can resume from the observed Refiner state.
             repository.upsert_work_execution(execution).await?;
-            repository.upsert_work_item(item).await?;
+            repository.save_work_item(item).await?;
             emit_execution_event(
                 event_callback,
                 "execution.refiner_status",
@@ -2920,7 +2964,16 @@ async fn poll_refiner_job(
             );
         } else {
             repository.upsert_work_execution(execution).await?;
-            repository.upsert_work_item(item).await?;
+            repository.save_work_item(item).await?;
+        }
+        // save_work_item merged any concurrent change into `item`.  An abort
+        // ends this execution; a hold lets the job finish but keeps the
+        // operator's status (see operator_interruption).
+        if item.status == WorkStatus::Aborted {
+            return Err(anyhow!(
+                "work item was aborted by an operator; stopped following Refiner job {}",
+                job_id
+            ));
         }
 
         if matches!(
@@ -4979,6 +5032,182 @@ mod tests {
         );
 
         refiner_handle.abort();
+    }
+
+    /// Refiner surface whose job-detail endpoint applies an operator patch to
+    /// the work item the first time it is polled, then reports completion.
+    async fn spawn_refiner_surface_with_operator_patch(
+        repository: Arc<MemoryRepository>,
+        item_id: Uuid,
+        patch: WorkItemPatch,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let patch = Arc::new(tokio::sync::Mutex::new(Some(patch)));
+        let app = Router::new()
+            .route(
+                "/api/health",
+                get(|| async { Json(json!({"status": "ok"})) }),
+            )
+            .route(
+                REFINER_EXECUTION_PLAN_PATH,
+                post(|| async {
+                    Json(json!({
+                        "summary": "Stabilise the release gate.",
+                        "steps": [
+                            "Audit the failing verification seam.",
+                            "Extract the delivery helper.",
+                            "Update the targeted tests.",
+                            "Run the focused verification suite."
+                        ],
+                        "requirements_text": "Overview: fixture.\n",
+                        "project_name": "Release Stabiliser",
+                        "job_payload": {"source": "execution"}
+                    }))
+                }),
+            )
+            .route(
+                "/api/jobs/estimate",
+                post(|| async { Json(json!({"estimated_tokens": 512})) }),
+            )
+            .route(
+                "/api/jobs",
+                post(|| async { Json(json!({"job_id": "job-op"})) }),
+            )
+            .route(
+                "/api/jobs/{job_id}",
+                get(move |_: axum::extract::Path<String>| {
+                    let repository = repository.clone();
+                    let patch = patch.clone();
+                    async move {
+                        if let Some(patch) = patch.lock().await.take() {
+                            repository
+                                .patch_work_item(item_id, patch)
+                                .await
+                                .expect("operator patch");
+                        }
+                        Json(json!({"status": "completed"}))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind refiner");
+        let addr = listener.local_addr().expect("refiner addr");
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve refiner");
+        });
+        (format!("http://{}", addr), handle)
+    }
+
+    fn operator_race_item() -> WorkItem {
+        WorkItem::from_new(NewWorkItem {
+            dedupe_key: Some("operator:race".to_string()),
+            title: "Operator race".to_string(),
+            summary: "Fixture".to_string(),
+            target_service: None,
+            delivery_stage: Some(DeliveryStage::Development),
+            validated_stages: vec![],
+            rollout_strategy: Some(RolloutStrategy::Canary),
+            status: Some(WorkStatus::Scheduled),
+            priority: Some(90),
+            progress_pct: Some(0),
+            admin_override: false,
+            execution_approved: true,
+            verification_required: Some(true),
+            tags: vec![],
+            plan: json!({"action": "stabilize_release_gate"}),
+            depends_on: vec![],
+            source: None,
+            scheduled_for: None,
+        })
+    }
+
+    /// CONDUCTOR-G05: the executor rewrote its claim-time copy, so an admin
+    /// hold made during the run was undone by the auto-advance.  The hold
+    /// must survive; the validated stage is still recorded as evidence.
+    #[tokio::test]
+    async fn admin_hold_during_execution_is_not_overwritten() {
+        let repository = Arc::new(MemoryRepository::new());
+        let item = operator_race_item();
+        repository.upsert_work_item(&item).await.expect("item");
+        let (refiner_url, handle) = spawn_refiner_surface_with_operator_patch(
+            repository.clone(),
+            item.id,
+            WorkItemPatch {
+                status: Some(WorkStatus::OnHold),
+                note: Some("operator hold".to_string()),
+                ..WorkItemPatch::default()
+            },
+        )
+        .await;
+        let mut config = ConductorConfig::default();
+        config.integrations.refiner.base_url = Some(refiner_url);
+        config.integrations.refiner.timeout_seconds = 2;
+        config.execution.poll_interval_seconds = 1;
+        config.validation.enabled = false;
+        config.validation.require_success = false;
+
+        let execution =
+            execute_specific_work_item(repository.as_ref(), &config, item.id, false, None)
+                .await
+                .expect("execution");
+        assert_eq!(execution.status, ExecutionStatus::Success);
+
+        let stored = repository.get_work_item(item.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, WorkStatus::OnHold, "operator hold kept");
+        assert!(stored.execution_approved);
+        assert_eq!(
+            stored.delivery_stage,
+            DeliveryStage::Development,
+            "not advanced"
+        );
+        assert!(stored.stage_is_validated(DeliveryStage::Development));
+        assert!(
+            stored
+                .notes
+                .iter()
+                .any(|note| note.ends_with("operator hold"))
+        );
+        assert!(
+            stored
+                .notes
+                .iter()
+                .any(|note| note.contains("left as the operator set them"))
+        );
+        handle.abort();
+    }
+
+    /// An operator abort stops following the Refiner job and is recorded as
+    /// a cancelled execution; the item stays aborted.
+    #[tokio::test]
+    async fn operator_abort_during_execution_cancels_it() {
+        let repository = Arc::new(MemoryRepository::new());
+        let item = operator_race_item();
+        repository.upsert_work_item(&item).await.expect("item");
+        let (refiner_url, handle) = spawn_refiner_surface_with_operator_patch(
+            repository.clone(),
+            item.id,
+            WorkItemPatch {
+                status: Some(WorkStatus::Aborted),
+                ..WorkItemPatch::default()
+            },
+        )
+        .await;
+        let mut config = ConductorConfig::default();
+        config.integrations.refiner.base_url = Some(refiner_url);
+        config.integrations.refiner.timeout_seconds = 2;
+        config.execution.poll_interval_seconds = 1;
+        config.validation.enabled = false;
+        config.validation.require_success = false;
+
+        let execution =
+            execute_specific_work_item(repository.as_ref(), &config, item.id, false, None)
+                .await
+                .expect("execution");
+        assert_eq!(execution.status, ExecutionStatus::Cancelled);
+        let stored = repository.get_work_item(item.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, WorkStatus::Aborted);
+        assert!(!stored.stage_is_validated(DeliveryStage::Development));
+        handle.abort();
     }
 
     #[tokio::test]

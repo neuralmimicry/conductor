@@ -17,9 +17,10 @@ use crate::{
         FindingProvenance, FindingRecord, FindingSeverity, FindingStatus, ImprovementCycle,
         MaintenanceObservation, RepositorySnapshot, ResearchProject, RolloutStrategy, RunStatus,
         ServiceHealth, ServiceMetricSample, ServiceSnapshot, TraceabilityLink, WorkExecution,
-        WorkItem, WorkItemListFilter, WorkItemListPage, WorkItemPatch, WorkStatus,
+        WorkItem, WorkItemListFilter, WorkItemListPage, WorkItemPatch, WorkItemVersionConflict,
+        WorkStatus,
     },
-    repository::ConductorRepository,
+    repository::{ConductorRepository, WORK_ITEM_WRITE_ATTEMPTS},
 };
 
 pub struct PostgresRepository {
@@ -497,91 +498,27 @@ impl ConductorRepository for PostgresRepository {
     }
 
     async fn upsert_work_item(&self, item: &WorkItem) -> Result<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO work_items (
-                id, dedupe_key, title, summary, target_service, delivery_stage, validated_stages,
-                rollout_strategy, status, priority,
-                progress_pct, admin_override, execution_approved, verification_required,
-                source, tags, plan, approval_metadata, depends_on, notes, scheduled_for, claimed_by,
-                claim_expires_at, claim_token, started_at, finished_at, last_execution_id,
-                last_policy, created_at, updated_at
-            ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7,
-                $8, $9, $10, $11, $12,
-                $13, $14, $15, $16, $17, $18, $19, $20, $21,
-                $22, $23, $24, $25, $26, $27,
-                $28, $29, $30
-            )
-            ON CONFLICT (id) DO UPDATE SET
-                dedupe_key = EXCLUDED.dedupe_key,
-                title = EXCLUDED.title,
-                summary = EXCLUDED.summary,
-                target_service = EXCLUDED.target_service,
-                delivery_stage = EXCLUDED.delivery_stage,
-                validated_stages = EXCLUDED.validated_stages,
-                rollout_strategy = EXCLUDED.rollout_strategy,
-                status = EXCLUDED.status,
-                priority = EXCLUDED.priority,
-                progress_pct = EXCLUDED.progress_pct,
-                admin_override = EXCLUDED.admin_override,
-                execution_approved = EXCLUDED.execution_approved,
-                verification_required = EXCLUDED.verification_required,
-                source = EXCLUDED.source,
-                tags = EXCLUDED.tags,
-                plan = EXCLUDED.plan,
-                approval_metadata = EXCLUDED.approval_metadata,
-                depends_on = EXCLUDED.depends_on,
-                notes = EXCLUDED.notes,
-                scheduled_for = EXCLUDED.scheduled_for,
-                claimed_by = EXCLUDED.claimed_by,
-                claim_expires_at = EXCLUDED.claim_expires_at,
-                claim_token = EXCLUDED.claim_token,
-                started_at = EXCLUDED.started_at,
-                finished_at = EXCLUDED.finished_at,
-                last_execution_id = EXCLUDED.last_execution_id,
-                last_policy = EXCLUDED.last_policy,
-                updated_at = EXCLUDED.updated_at
-            "#,
-        )
-        .bind(item.id)
-        .bind(&item.dedupe_key)
-        .bind(&item.title)
-        .bind(&item.summary)
-        .bind(&item.target_service)
-        .bind(item.delivery_stage.as_str())
-        .bind(Json(
-            item.validated_stages
-                .iter()
-                .map(|stage| stage.as_str().to_string())
-                .collect::<Vec<_>>(),
-        ))
-        .bind(item.rollout_strategy.as_str())
-        .bind(item.status.as_str())
-        .bind(item.priority)
-        .bind(item.progress_pct)
-        .bind(item.admin_override)
-        .bind(item.execution_approved)
-        .bind(item.verification_required)
-        .bind(&item.source)
-        .bind(Json(item.tags.clone()))
-        .bind(Json(item.plan.clone()))
-        .bind(Json(item.approval_metadata.clone()))
-        .bind(Json(item.depends_on.clone()))
-        .bind(Json(item.notes.clone()))
-        .bind(item.scheduled_for)
-        .bind(&item.claimed_by)
-        .bind(item.claim_expires_at)
-        .bind(item.claim_token)
-        .bind(item.started_at)
-        .bind(item.finished_at)
-        .bind(item.last_execution_id)
-        .bind(Json(item.last_policy.clone()))
-        .bind(item.created_at)
-        .bind(item.updated_at)
-        .execute(&self.pool)
-        .await?;
+        // Unconditional replace; still bumps the version so conditional
+        // writers notice that the row changed.
+        let sql = format!("{WORK_ITEM_INSERT_SQL} {WORK_ITEM_UPDATE_SET_SQL} RETURNING version");
+        bind_work_item(sqlx::query(&sql), item)
+            .fetch_one(&self.pool)
+            .await?;
         Ok(())
+    }
+
+    async fn compare_and_swap_work_item(&self, item: &WorkItem) -> Result<Option<i64>> {
+        // INSERT ... ON CONFLICT DO UPDATE ... WHERE: a new row is inserted
+        // at version + 1; an existing row is replaced only while it still has
+        // the version this copy was read at, otherwise no row is returned.
+        let sql = format!(
+            "{WORK_ITEM_INSERT_SQL} {WORK_ITEM_UPDATE_SET_SQL} WHERE work_items.version = $31 RETURNING version"
+        );
+        let row = bind_work_item(sqlx::query(&sql), item)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.map(|row| row.try_get::<i64, _>("version").map_err(Into::into))
+            .transpose()
     }
 
     async fn list_work_items(&self) -> Result<Vec<WorkItem>> {
@@ -647,12 +584,36 @@ impl ConductorRepository for PostgresRepository {
     }
 
     async fn patch_work_item(&self, id: Uuid, patch: WorkItemPatch) -> Result<Option<WorkItem>> {
-        if let Some(mut item) = self.get_work_item(id).await? {
-            item.apply_patch(patch);
-            self.upsert_work_item(&item).await?;
-            return Ok(Some(item));
+        // Read-modify-write with a version check, re-applying the patch to a
+        // fresh read on conflict so the admin's change lands on the newest
+        // state instead of overwriting it with a stale copy.
+        for _ in 0..WORK_ITEM_WRITE_ATTEMPTS {
+            let Some(mut item) = self.get_work_item(id).await? else {
+                return Ok(None);
+            };
+            if let Some(expected_version) = patch.expected_version
+                && expected_version != item.version
+            {
+                return Err(WorkItemVersionConflict {
+                    id,
+                    expected_version,
+                    actual_version: Some(item.version),
+                }
+                .into());
+            }
+            item.apply_patch(patch.clone());
+            if let Some(version) = self.compare_and_swap_work_item(&item).await? {
+                item.version = version;
+                item.capture_concurrency_base();
+                return Ok(Some(item));
+            }
         }
-        Ok(None)
+        Err(WorkItemVersionConflict {
+            id,
+            expected_version: patch.expected_version.unwrap_or_default(),
+            actual_version: None,
+        }
+        .into())
     }
 
     async fn find_work_item_by_dedupe_key(&self, dedupe_key: &str) -> Result<Option<WorkItem>> {
@@ -738,7 +699,8 @@ impl ConductorRepository for PostgresRepository {
                 SET claimed_by = $2,
                     claim_expires_at = $3,
                     claim_token = $4,
-                    updated_at = $5
+                    updated_at = $5,
+                    version = version + 1
                 WHERE id = $1
                 RETURNING *
                 "#,
@@ -788,7 +750,8 @@ impl ConductorRepository for PostgresRepository {
                 r#"
                 UPDATE work_items
                 SET status = 'scheduled',
-                    updated_at = $2
+                    updated_at = $2,
+                    version = version + 1
                 WHERE id = $1
                   AND status <> 'scheduled'
                 "#,
@@ -826,7 +789,8 @@ impl ConductorRepository for PostgresRepository {
             SET claimed_by = $2,
                 claim_expires_at = $3,
                 claim_token = $4,
-                updated_at = $5
+                updated_at = $5,
+                version = version + 1
             WHERE id = $1
             RETURNING *
             "#,
@@ -849,7 +813,8 @@ impl ConductorRepository for PostgresRepository {
             SET claimed_by = NULL,
                 claim_expires_at = NULL,
                 claim_token = NULL,
-                updated_at = NOW()
+                updated_at = NOW(),
+                version = version + 1
             WHERE id = $1
               AND claim_token = $2
             "#,
@@ -1190,8 +1155,105 @@ impl ConductorRepository for PostgresRepository {
     }
 }
 
+/// Column list and values for a work-item write.  `$31` is the version the
+/// writer read; a fresh insert stores `$31 + 1`.
+const WORK_ITEM_INSERT_SQL: &str = r#"
+    INSERT INTO work_items (
+        id, dedupe_key, title, summary, target_service, delivery_stage, validated_stages,
+        rollout_strategy, status, priority,
+        progress_pct, admin_override, execution_approved, verification_required,
+        source, tags, plan, approval_metadata, depends_on, notes, scheduled_for, claimed_by,
+        claim_expires_at, claim_token, started_at, finished_at, last_execution_id,
+        last_policy, created_at, updated_at, version
+    ) VALUES (
+        $1, $2, $3, $4, $5, $6, $7,
+        $8, $9, $10, $11, $12,
+        $13, $14, $15, $16, $17, $18, $19, $20, $21,
+        $22, $23, $24, $25, $26, $27,
+        $28, $29, $30, $31 + 1
+    )
+"#;
+
+/// Full-row replacement on conflict.  Every replacement bumps the stored
+/// version, whichever writer performs it.
+const WORK_ITEM_UPDATE_SET_SQL: &str = r#"
+    ON CONFLICT (id) DO UPDATE SET
+        dedupe_key = EXCLUDED.dedupe_key,
+        title = EXCLUDED.title,
+        summary = EXCLUDED.summary,
+        target_service = EXCLUDED.target_service,
+        delivery_stage = EXCLUDED.delivery_stage,
+        validated_stages = EXCLUDED.validated_stages,
+        rollout_strategy = EXCLUDED.rollout_strategy,
+        status = EXCLUDED.status,
+        priority = EXCLUDED.priority,
+        progress_pct = EXCLUDED.progress_pct,
+        admin_override = EXCLUDED.admin_override,
+        execution_approved = EXCLUDED.execution_approved,
+        verification_required = EXCLUDED.verification_required,
+        source = EXCLUDED.source,
+        tags = EXCLUDED.tags,
+        plan = EXCLUDED.plan,
+        approval_metadata = EXCLUDED.approval_metadata,
+        depends_on = EXCLUDED.depends_on,
+        notes = EXCLUDED.notes,
+        scheduled_for = EXCLUDED.scheduled_for,
+        claimed_by = EXCLUDED.claimed_by,
+        claim_expires_at = EXCLUDED.claim_expires_at,
+        claim_token = EXCLUDED.claim_token,
+        started_at = EXCLUDED.started_at,
+        finished_at = EXCLUDED.finished_at,
+        last_execution_id = EXCLUDED.last_execution_id,
+        last_policy = EXCLUDED.last_policy,
+        updated_at = EXCLUDED.updated_at,
+        version = work_items.version + 1
+"#;
+
+fn bind_work_item<'q>(
+    query: sqlx::query::Query<'q, Postgres, sqlx::postgres::PgArguments>,
+    item: &'q WorkItem,
+) -> sqlx::query::Query<'q, Postgres, sqlx::postgres::PgArguments> {
+    query
+        .bind(item.id)
+        .bind(&item.dedupe_key)
+        .bind(&item.title)
+        .bind(&item.summary)
+        .bind(&item.target_service)
+        .bind(item.delivery_stage.as_str())
+        .bind(Json(
+            item.validated_stages
+                .iter()
+                .map(|stage| stage.as_str().to_string())
+                .collect::<Vec<_>>(),
+        ))
+        .bind(item.rollout_strategy.as_str())
+        .bind(item.status.as_str())
+        .bind(item.priority)
+        .bind(item.progress_pct)
+        .bind(item.admin_override)
+        .bind(item.execution_approved)
+        .bind(item.verification_required)
+        .bind(&item.source)
+        .bind(Json(item.tags.clone()))
+        .bind(Json(item.plan.clone()))
+        .bind(Json(item.approval_metadata.clone()))
+        .bind(Json(item.depends_on.clone()))
+        .bind(Json(item.notes.clone()))
+        .bind(item.scheduled_for)
+        .bind(&item.claimed_by)
+        .bind(item.claim_expires_at)
+        .bind(item.claim_token)
+        .bind(item.started_at)
+        .bind(item.finished_at)
+        .bind(item.last_execution_id)
+        .bind(Json(item.last_policy.clone()))
+        .bind(item.created_at)
+        .bind(item.updated_at)
+        .bind(item.version)
+}
+
 fn map_work_item(row: PgRow) -> Result<WorkItem> {
-    Ok(WorkItem {
+    let mut item = WorkItem {
         id: row.try_get("id")?,
         dedupe_key: row.try_get("dedupe_key")?,
         title: row.try_get("title")?,
@@ -1233,7 +1295,11 @@ fn map_work_item(row: PgRow) -> Result<WorkItem> {
         last_policy: row.try_get::<Json<serde_json::Value>, _>("last_policy")?.0,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
-    })
+        version: row.try_get("version")?,
+        concurrency_base: None,
+    };
+    item.capture_concurrency_base();
+    Ok(item)
 }
 
 fn map_service_snapshot(row: PgRow) -> Result<ServiceSnapshot> {
@@ -1447,4 +1513,157 @@ fn map_conductor_event(row: PgRow) -> Result<ConductorEvent> {
 
 fn map_research_project(row: PgRow) -> Result<ResearchProject> {
     Ok(row.try_get::<Json<ResearchProject>, _>("payload")?.0)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Database-backed checks of the work-item concurrency contract.
+    //!
+    //! These run only when `CONDUCTOR_TEST_DATABASE_URL` points at a
+    //! disposable Postgres database (migrations are applied to it), for
+    //! example:
+    //!
+    //! ```text
+    //! podman run -d --rm --name conductor-test-pg -p 55432:5432 \
+    //!   -e POSTGRES_PASSWORD=conductor -e POSTGRES_DB=conductor postgres:16
+    //! CONDUCTOR_TEST_DATABASE_URL=postgres://postgres:conductor@127.0.0.1:55432/conductor \
+    //!   cargo test storage::postgres
+    //! ```
+    //!
+    //! Without the variable they return early, so the default suite stays
+    //! offline.
+    use super::*;
+    use crate::models::NewWorkItem;
+    use serde_json::json;
+
+    async fn repository() -> Option<PostgresRepository> {
+        let url = std::env::var("CONDUCTOR_TEST_DATABASE_URL").ok()?;
+        Some(
+            PostgresRepository::connect(&DatabaseConfig {
+                url,
+                max_connections: 4,
+                run_migrations: true,
+            })
+            .await
+            .expect("connect to CONDUCTOR_TEST_DATABASE_URL"),
+        )
+    }
+
+    fn new_item() -> WorkItem {
+        WorkItem::from_new(NewWorkItem {
+            dedupe_key: Some(format!("pg-concurrency:{}", Uuid::new_v4())),
+            title: "Postgres concurrency fixture".to_string(),
+            summary: "Fixture".to_string(),
+            target_service: None,
+            delivery_stage: Some(DeliveryStage::Development),
+            validated_stages: Vec::new(),
+            rollout_strategy: None,
+            status: Some(WorkStatus::Scheduled),
+            priority: Some(50),
+            progress_pct: Some(0),
+            admin_override: false,
+            execution_approved: true,
+            verification_required: Some(true),
+            tags: Vec::new(),
+            plan: json!({"action": "fixture"}),
+            depends_on: Vec::new(),
+            source: Some("test".to_string()),
+            scheduled_for: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn postgres_work_item_writes_are_versioned_and_conditional() {
+        let Some(repository) = repository().await else {
+            eprintln!("CONDUCTOR_TEST_DATABASE_URL unset; skipping Postgres test");
+            return;
+        };
+        let item = new_item();
+        repository.upsert_work_item(&item).await.expect("insert");
+        let stored = repository.get_work_item(item.id).await.unwrap().unwrap();
+        assert_eq!(stored.version, 1);
+
+        // Conditional write against the read version succeeds and bumps it.
+        let mut copy = stored.clone();
+        copy.progress_pct = 10;
+        assert_eq!(
+            repository.compare_and_swap_work_item(&copy).await.unwrap(),
+            Some(2)
+        );
+        // The same stale copy is refused the second time.
+        assert_eq!(
+            repository.compare_and_swap_work_item(&copy).await.unwrap(),
+            None
+        );
+
+        // Admin hold through PATCH, then a stale executor copy saves.
+        let mut executor_copy = repository.get_work_item(item.id).await.unwrap().unwrap();
+        repository
+            .patch_work_item(
+                item.id,
+                WorkItemPatch {
+                    status: Some(WorkStatus::OnHold),
+                    note: Some("admin hold".to_string()),
+                    ..WorkItemPatch::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        executor_copy.status = WorkStatus::Success;
+        executor_copy.progress_pct = 100;
+        repository
+            .save_work_item(&mut executor_copy)
+            .await
+            .expect("merged save");
+        let stored = repository.get_work_item(item.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, WorkStatus::OnHold);
+        assert_eq!(stored.progress_pct, 100);
+        assert_eq!(stored.version, executor_copy.version);
+
+        // A stale expected_version is refused with the typed conflict.
+        let error = repository
+            .patch_work_item(
+                item.id,
+                WorkItemPatch {
+                    execution_approved: Some(false),
+                    expected_version: Some(1),
+                    ..WorkItemPatch::default()
+                },
+            )
+            .await
+            .expect_err("stale expected_version");
+        assert!(error.downcast_ref::<WorkItemVersionConflict>().is_some());
+
+        // Claim and release bump the version too.
+        repository
+            .patch_work_item(
+                item.id,
+                WorkItemPatch {
+                    status: Some(WorkStatus::Scheduled),
+                    ..WorkItemPatch::default()
+                },
+            )
+            .await
+            .unwrap();
+        let before = repository.get_work_item(item.id).await.unwrap().unwrap();
+        let claimed = repository
+            .claim_work_item_for_execution(item.id, now_for_test(), "pg-test", 60, false, 1_000)
+            .await
+            .unwrap()
+            .expect("claim");
+        assert_eq!(claimed.version, before.version + 1);
+        assert!(
+            repository
+                .release_work_item_claim(item.id, claimed.claim_token.unwrap())
+                .await
+                .unwrap()
+        );
+        let after = repository.get_work_item(item.id).await.unwrap().unwrap();
+        assert_eq!(after.version, claimed.version + 1);
+    }
+
+    fn now_for_test() -> DateTime<Utc> {
+        crate::models::now_utc()
+    }
 }

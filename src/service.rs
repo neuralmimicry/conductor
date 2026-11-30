@@ -18,6 +18,7 @@ use crate::{
     approvals::{
         approval_failure_metadata, build_approval_metadata, metadata_matches_item,
         metadata_retry_due, metadata_schedule_now, metadata_verdict, request_ai_approval,
+        work_item_approval_fingerprint,
     },
     config::ConductorConfig,
     discovery::discover_and_probe,
@@ -1430,7 +1431,7 @@ impl ConductorService {
                 gap.progress_pct = 100;
                 gap.finished_at = Some(now_utc());
                 gap.notes.push("Continuum audit source restored; individual restart investigations remain separate work items.".into());
-                self.repository.upsert_work_item(&gap).await?;
+                self.repository.save_work_item(&mut gap).await?;
             }
         }
         let inventory = control
@@ -1745,7 +1746,7 @@ impl ConductorService {
             item.started_at.get_or_insert_with(now_utc);
         }
         item.updated_at = now_utc();
-        self.repository.upsert_work_item(&item).await?;
+        self.repository.save_work_item(&mut item).await?;
         let mut event = ConductorEvent::new(
             "host_recovery.log_review",
             format!("Warm-restart follow-up recorded for {host}"),
@@ -2720,7 +2721,13 @@ impl ConductorService {
                         .to_string();
                     }
 
-                    let mut item = original.clone();
+                    // The Gail review can take minutes.  Apply its verdict to
+                    // the current row, not to the copy read before the call:
+                    // an admin hold, override or de-approval, or a planner
+                    // refresh made in the meantime must not be overwritten.
+                    let Some(mut item) = self.fresh_item_for_review_result(&original).await? else {
+                        continue;
+                    };
                     if effective_approval
                         && !policy.sensitive_targets.is_empty()
                         && matches!(
@@ -2795,13 +2802,17 @@ impl ConductorService {
                         item.status = WorkStatus::OnHold;
                     }
 
-                    self.repository.upsert_work_item(&item).await?;
+                    self.repository.save_work_item(&mut item).await?;
                     self.publish_event(event);
                 }
                 Ok(None) => break,
                 Err(error) => {
                     errors.push(format!("{}: {}", original.id, error));
-                    let mut failed_item = original.clone();
+                    let Some(mut failed_item) =
+                        self.fresh_item_for_review_result(&original).await?
+                    else {
+                        continue;
+                    };
                     failed_item.approval_metadata =
                         approval_failure_metadata(&original.approval_metadata, &error.to_string());
                     failed_item.notes.push(format!(
@@ -2813,7 +2824,7 @@ impl ConductorService {
                             .and_then(Value::as_i64)
                             .unwrap_or_default()
                     ));
-                    self.repository.upsert_work_item(&failed_item).await?;
+                    self.repository.save_work_item(&mut failed_item).await?;
                     let mut event = ConductorEvent::new(
                         "approval.failed",
                         format!("AI approval failed for {}: {}", original.title, error),
@@ -2855,6 +2866,44 @@ impl ConductorService {
         self.publish_event(event);
 
         Ok(approved)
+    }
+
+    /// Re-read a reviewed work item before applying the review outcome.
+    ///
+    /// Returns `None` (and publishes `approval.discarded`) when the item no
+    /// longer awaits review, or when what was reviewed changed while Gail was
+    /// deciding: a verdict on old content must not approve new content.
+    async fn fresh_item_for_review_result(&self, reviewed: &WorkItem) -> Result<Option<WorkItem>> {
+        let Some(fresh) = self.repository.get_work_item(reviewed.id).await? else {
+            return Ok(None);
+        };
+        let reason = if fresh.admin_override {
+            Some("an admin override was set during the review")
+        } else if !work_item_requires_ai_review(&fresh) {
+            Some("the item no longer awaits review (approved, held, running or finished meanwhile)")
+        } else if work_item_approval_fingerprint(&fresh) != work_item_approval_fingerprint(reviewed)
+        {
+            Some("the reviewed scope changed during the review")
+        } else {
+            None
+        };
+        let Some(reason) = reason else {
+            return Ok(Some(fresh));
+        };
+        let mut event = ConductorEvent::new(
+            "approval.discarded",
+            format!("AI review result for {} discarded: {reason}", fresh.title),
+            json!({
+                "work_item_id": fresh.id.to_string(),
+                "reason": reason,
+                "reviewed_version": reviewed.version,
+                "current_version": fresh.version,
+            }),
+        );
+        event.work_item_id = Some(fresh.id);
+        event.status = Some("discarded".to_string());
+        self.publish_event(event);
+        Ok(None)
     }
 
     pub async fn run_self_test_cycle(&self) -> Result<bool> {
@@ -4350,7 +4399,7 @@ impl ConductorService {
                 });
                 let mut item = original.clone();
                 if normalise_protected_rollout(&mut item, target_service) {
-                    self.repository.upsert_work_item(&item).await?;
+                    self.repository.save_work_item(&mut item).await?;
                 }
                 let policy = evaluate_work_item_with_repositories(
                     &self.config,
@@ -4372,7 +4421,7 @@ impl ConductorService {
                     "{} automatically approved because the administrator approval gate is disabled",
                     now_utc().to_rfc3339()
                 ));
-                self.repository.upsert_work_item(&item).await?;
+                self.repository.save_work_item(&mut item).await?;
             }
             work_items = self.repository.list_work_items().await?;
         }
@@ -4393,7 +4442,7 @@ impl ConductorService {
             });
             let mut item = original.clone();
             if normalise_protected_rollout(&mut item, target_service) {
-                self.repository.upsert_work_item(&item).await?;
+                self.repository.save_work_item(&mut item).await?;
             }
             let policy = evaluate_work_item_with_repositories(
                 &self.config,
@@ -4440,7 +4489,7 @@ impl ConductorService {
                 "{} scheduled for execution after approval gates passed",
                 scheduled_at.to_rfc3339()
             ));
-            self.repository.upsert_work_item(&item).await?;
+            self.repository.save_work_item(&mut item).await?;
             scheduled += 1;
 
             let mut event = ConductorEvent::new(
@@ -4534,7 +4583,7 @@ impl ConductorService {
             }
             updated.notes.push(note);
             updated.updated_at = now_utc();
-            self.repository.upsert_work_item(&updated).await?;
+            self.repository.save_work_item(&mut updated).await?;
             return Ok(updated);
         }
 
@@ -4564,7 +4613,7 @@ impl ConductorService {
             scheduled_for: None,
         });
         item.notes.push(note);
-        self.repository.upsert_work_item(&item).await?;
+        self.repository.save_work_item(&mut item).await?;
         Ok(item)
     }
 
@@ -9754,6 +9803,111 @@ mod tests {
         );
 
         gail_handle.abort();
+    }
+
+    /// CONDUCTOR-G05: the approval cycle used to write the copy it read
+    /// before the (minutes-long) Gail call, undoing any change made during
+    /// the review.  An admin override set mid-review must survive and the
+    /// stale verdict must be discarded.
+    #[tokio::test]
+    async fn ai_approval_cycle_does_not_overwrite_changes_made_during_review() {
+        for change in ["admin_override", "scope"] {
+            let repository = Arc::new(MemoryRepository::new());
+            let item = WorkItem::from_new(NewWorkItem {
+                dedupe_key: Some("gail:trading".to_string()),
+                title: "Improve Gail trading".to_string(),
+                summary: "Tighten Gail's crypto trading controls".to_string(),
+                target_service: Some("gail".to_string()),
+                delivery_stage: Some(DeliveryStage::Development),
+                validated_stages: vec![],
+                rollout_strategy: Some(RolloutStrategy::Direct),
+                status: Some(WorkStatus::Planned),
+                priority: Some(90),
+                progress_pct: Some(0),
+                admin_override: false,
+                execution_approved: false,
+                verification_required: Some(true),
+                tags: vec!["gail".to_string()],
+                plan: json!({"action": "tighten_trading_controls"}),
+                depends_on: vec![],
+                source: Some("planner".to_string()),
+                scheduled_for: None,
+            });
+            repository.upsert_work_item(&item).await.expect("work item");
+
+            // Gail mock that changes the item while "deciding", then approves.
+            let mock_repository = repository.clone();
+            let item_id = item.id;
+            let app = Router::new()
+                .route("/healthz", get(|| async { Json(json!({"ok": true})) }))
+                .route(
+                "/v1/llm/complete",
+                post(move |Json(_request): Json<Value>| {
+                    let repository = mock_repository.clone();
+                    async move {
+                        let patch = if change == "admin_override" {
+                            crate::models::WorkItemPatch {
+                                admin_override: Some(true),
+                                note: Some("admin took over".to_string()),
+                                ..crate::models::WorkItemPatch::default()
+                            }
+                        } else {
+                            crate::models::WorkItemPatch {
+                                plan: Some(json!({"action": "rewrite_trading_engine"})),
+                                ..crate::models::WorkItemPatch::default()
+                            }
+                        };
+                        repository
+                            .patch_work_item(item_id, patch)
+                            .await
+                            .expect("concurrent change");
+                        Json(json!({
+                            "request_id": "approval-race",
+                            "text": "{\"approved\":true,\"confidence\":0.95,\"risk_level\":\"low\",\"reason\":\"ok\",\"required_actions\":[],\"schedule_now\":true}",
+                            "provider": "test-provider",
+                            "model": "test-model",
+                            "latency_ms": 1
+                        }))
+                    }
+                }),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gail");
+            let gail_base_url = format!("http://{}", listener.local_addr().expect("addr"));
+            let gail_handle = tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("serve gail mock");
+            });
+
+            let mut config = ConductorConfig::default();
+            config.execution.enabled = false;
+            config.integrations.atlassian.enabled = false;
+            config.integrations.gail.base_url = Some(gail_base_url);
+            config.policy.ai_approvals_enabled = true;
+            let service = ConductorService::new(
+                config,
+                repository.clone(),
+                build_http_client(2).expect("http client"),
+            );
+            let approved = service
+                .run_ai_approval_cycle()
+                .await
+                .expect("approval cycle");
+            assert_eq!(approved, 0, "{change}: the stale verdict is discarded");
+
+            let stored = repository
+                .get_work_item(item.id)
+                .await
+                .expect("fetch")
+                .expect("item");
+            assert!(!stored.execution_approved, "{change}");
+            assert_eq!(stored.approval_metadata, json!({}), "{change}");
+            assert_eq!(stored.status, WorkStatus::Planned, "{change}");
+            if change == "admin_override" {
+                assert!(stored.admin_override, "the admin override survives");
+            } else {
+                assert_eq!(stored.plan["action"], json!("rewrite_trading_engine"));
+            }
+            gail_handle.abort();
+        }
     }
 
     #[tokio::test]

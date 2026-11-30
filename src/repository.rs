@@ -5,8 +5,13 @@ use crate::models::{
     ConductorEvent, DiscoveryRun, FindingEvidence, FindingProvenance, FindingRecord,
     ImprovementCycle, MaintenanceObservation, RepositorySnapshot, ResearchProject,
     ServiceMetricSample, ServiceSnapshot, TraceabilityLink, WorkExecution, WorkItem,
-    WorkItemListFilter, WorkItemListPage, WorkItemPatch,
+    WorkItemListFilter, WorkItemListPage, WorkItemPatch, WorkItemVersionConflict,
 };
+
+/// Attempts of a conditional work-item write (read, merge, write) before the
+/// writer gives up with [`WorkItemVersionConflict`].  Conflicts need another
+/// writer committing between our read and write, so a handful is plenty.
+pub const WORK_ITEM_WRITE_ATTEMPTS: usize = 8;
 
 #[async_trait]
 pub trait ConductorRepository: Send + Sync {
@@ -55,13 +60,65 @@ pub trait ConductorRepository: Send + Sync {
         limit: usize,
     ) -> anyhow::Result<Vec<ServiceMetricSample>>;
 
+    /// Unconditional write: inserts or replaces the whole row and bumps its
+    /// version.  Use it to create items, or in tests.  Code that read an item
+    /// and writes it back must use [`Self::save_work_item`] instead, or it can
+    /// silently undo a concurrent change.
     async fn upsert_work_item(&self, item: &WorkItem) -> anyhow::Result<()>;
+    /// Conditional write: stores `item` only if the row still has
+    /// `item.version`, or does not exist yet.  Returns the new stored version,
+    /// or `None` when another writer changed the row first.
+    async fn compare_and_swap_work_item(&self, item: &WorkItem) -> anyhow::Result<Option<i64>>;
+    /// Persist a working copy without losing concurrent changes.
+    ///
+    /// Writes conditionally; when another writer committed first, re-reads
+    /// the row, merges this copy's changes onto it three-way (see
+    /// [`WorkItem::merge_concurrent_update`]) and retries.  On success `item`
+    /// holds exactly what was stored, including its new version, so the
+    /// caller can keep working with it.
+    async fn save_work_item(&self, item: &mut WorkItem) -> anyhow::Result<()> {
+        for _ in 0..WORK_ITEM_WRITE_ATTEMPTS {
+            if let Some(version) = self.compare_and_swap_work_item(item).await? {
+                item.version = version;
+                item.capture_concurrency_base();
+                return Ok(());
+            }
+            let fresh = self.get_work_item(item.id).await?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "work item {} was deleted while it was being updated",
+                    item.id
+                )
+            })?;
+            let base = item
+                .concurrency_base()
+                .cloned()
+                .unwrap_or_else(|| fresh.clone());
+            tracing::debug!(
+                target: "conductor::storage",
+                work_item_id = %item.id,
+                expected_version = item.version,
+                stored_version = fresh.version,
+                "work item changed concurrently; merging"
+            );
+            *item = WorkItem::merge_concurrent_update(&base, &fresh, item);
+        }
+        Err(WorkItemVersionConflict {
+            id: item.id,
+            expected_version: item.version,
+            actual_version: None,
+        }
+        .into())
+    }
     async fn list_work_items(&self) -> anyhow::Result<Vec<WorkItem>>;
     async fn list_work_items_page(
         &self,
         filter: &WorkItemListFilter,
     ) -> anyhow::Result<WorkItemListPage>;
     async fn get_work_item(&self, id: uuid::Uuid) -> anyhow::Result<Option<WorkItem>>;
+    /// Apply an admin patch atomically to the current row.  The patch is
+    /// re-applied to a fresh read on conflict, so the admin's intent always
+    /// lands on the newest state.  When `patch.expected_version` is set and
+    /// does not match, fails with [`WorkItemVersionConflict`].
     async fn patch_work_item(
         &self,
         id: uuid::Uuid,
