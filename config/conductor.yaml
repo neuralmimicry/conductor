@@ -52,6 +52,7 @@ validation:
   timeout_seconds: 600
   max_output_bytes: 4096
   max_commands: 6
+  workspace_root: "/app/data/validation-workspaces"
 
 self_test:
   enabled: true

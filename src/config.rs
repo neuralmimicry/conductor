@@ -158,9 +158,14 @@ pub struct ValidationConfig {
     pub enabled: bool,
     pub require_success: bool,
     pub allow_missing_tooling: bool,
+    /// Per-command timeout, also applied to each git step of the checkout.
     pub timeout_seconds: u64,
     pub max_output_bytes: usize,
     pub max_commands: usize,
+    /// Writable directory for the per-execution checkout of the commit
+    /// Refiner produced.  Validation runs there, never in the read-only
+    /// estate mount; each checkout is removed afterwards.
+    pub workspace_root: PathBuf,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -673,6 +678,7 @@ impl Default for ValidationConfig {
             timeout_seconds: 600,
             max_output_bytes: 4096,
             max_commands: 6,
+            workspace_root: PathBuf::from("/app/data/validation-workspaces"),
         }
     }
 }

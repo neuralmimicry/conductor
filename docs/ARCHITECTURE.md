@@ -71,6 +71,7 @@ The main loops are:
 - `src/validation.rs`
   - Discovers bounded project-native verification commands.
   - Executes local validation commands with timeout, output truncation, and missing-tooling tolerance.
+  - Runs them in a scratch checkout of the commit Refiner produced (local objects first, then a shallow fetch from the reported remote), records the validated commit, and fails closed when no commit identity is available.
 - `src/service.rs`
   - Orchestration layer for repository access, auth behavior, DORA-aware summary generation, traceability-link persistence, Refiner/Tracey/Atlassian lifecycle operations, estate traceability graph assembly, and background loops.
 - `src/app.rs`
