@@ -109,6 +109,14 @@ Prometheus should scrape this endpoint so the telemetry survives Conductor
 restarts in the time-series store; the counters themselves are deliberately
 not persisted in the application database.
 
+Planner retry controls in `config/conductor.yaml`:
+
+- `planning.failed_item_retry_max_attempts` (default `2`): consecutive failed executions of one work item, counting the first attempt, after which the planner stops reopening it. The count resets after a successful execution. An admin can reopen the item with `PATCH /api/v1/work-items/{id}` and `{"status": "planned"}`. `0` disables automatic reopening.
+- `planning.failed_item_retry_backoff_seconds` (default `21600`): delay before the first retry. Each further consecutive failure doubles it.
+- `planning.failed_item_retry_max_backoff_seconds` (default `604800`): ceiling for that delay.
+
+The planner compares a recommendation with its work item by scope: title, target service, dependencies and the plan with live measurements removed (numbers, `headline`, `metrics`, `sample_count`). Drifting evidence such as Postgres utilisation therefore no longer clears an approval or reopens a failure on every planning cycle. A scope change on a failed item refreshes it, but the item reopens only when the retry policy allows it.
+
 Important delivery controls in `config/conductor.yaml`:
 
 - `delivery.auto_advance`: automatically promotes a successfully verified work item to the next stage.
