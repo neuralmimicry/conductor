@@ -1228,8 +1228,15 @@ pub fn detect_findings(
             ));
         }
 
+        // Only a repository Conductor actually scanned can be said to lack
+        // tests: discovery inspects the local checkout for test directories,
+        // inline Rust tests, pytest/Go/JS test files, runner configs, CTest
+        // and CI test steps (see discovery::detect_test_evidence).  A
+        // GitHub-only entry has no scan, and absence of evidence there must
+        // not generate code-change work.
         if !repository.capabilities.contains(&"tests".to_string())
             && !repository.linked_services.is_empty()
+            && repository.local_path.is_some()
         {
             let priority = if repository.criticality == "high" {
                 72
@@ -1269,7 +1276,7 @@ pub fn detect_findings(
                     evidence_type: "repository_snapshot".to_string(),
                     source_kind: "inventory".to_string(),
                     source_ref: repository.repo_key.clone(),
-                    summary: "Repository capabilities do not include tests while linked services are present".to_string(),
+                    summary: "A scan of the local checkout found no test directory, inline Rust tests, pytest/Go/JS test files, test-runner configuration, CTest registration or CI test step while linked services are present".to_string(),
                     payload: repository_evidence_payload(&repository),
                 }],
                 vec![
@@ -2229,6 +2236,31 @@ mod tests {
                 .iter()
                 .any(|item| item.finding.finding_key == "repository_test_baseline:gail")
         );
+    }
+
+    #[test]
+    fn detect_findings_skips_test_baseline_for_unscanned_repository() {
+        let mut repository = base_repository("gail");
+        repository.local_path = None;
+        let detected = detect_findings(&[], &[repository], &[], None, &[]);
+        assert!(
+            !detected
+                .iter()
+                .any(|item| item.finding.finding_key == "repository_test_baseline:gail"),
+            "no local scan means no evidence of missing tests"
+        );
+    }
+
+    #[test]
+    fn detect_findings_does_not_flag_repository_with_detected_tests() {
+        let mut repository = base_repository("conductor");
+        repository.capabilities.push("tests".to_string());
+        let detected = detect_findings(&[], &[repository], &[], None, &[]);
+        assert!(!detected.iter().any(|item| {
+            item.finding
+                .finding_key
+                .starts_with("repository_test_baseline:")
+        }));
     }
 
     #[test]

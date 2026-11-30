@@ -55,6 +55,7 @@ The main loops are:
 - `src/findings.rs`
   - Converts repository inventory, service topology, runtime probes, and trend summaries into typed findings.
   - Attaches evidence and provenance records that keep deterministic reasoning visible.
+  - Raises the "lacks a test baseline" finding only for a repository whose local checkout discovery scanned and found no test signal: test directories (top-level or nested), inline Rust tests, Cargo `[[test]]`/`[dev-dependencies]`, pytest files and config, `*_test.go`, Jest/Vitest/Mocha/Playwright config or dependencies, a real `package.json` test script, `*.test.*`/`*.spec.*` scripts, CTest registration, or a CI workflow that runs tests. The first matching signal is kept in the repository's `metadata.test_evidence`.
 - `src/planner.rs`
   - Persists typed findings and converts them into prioritized work items and dependency edges.
   - Seeds staged delivery metadata for every new recommendation.
