@@ -54,18 +54,75 @@ const REFINER_POLL_TRANSIENT_RETRY_BASE_SECONDS: u64 = 1;
 // missing jobs after the grace period remain failures.
 const REFINER_POLL_NOT_FOUND_GRACE_LIMIT: usize = 4;
 
+/// Key under which a submitted execution's [`ResumeContext`] is stored in
+/// `work_executions.request_payload`.  It is written after the job was
+/// submitted, so it is never sent to Refiner.
+const RESUME_CONTEXT_KEY: &str = "conductor_resume";
+
+/// What the post-job pipeline needs beyond the stored execution, persisted
+/// at submission so another Conductor process can finish the execution
+/// (CONDUCTOR-G07).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct ResumeContext {
+    required_verifications: Vec<String>,
+    requires_live_protected_readiness: bool,
+    safety_contract: Value,
+    safety_baseline: Value,
+    /// Process that owns the execution; see [`process_instance_id`].
+    process: Uuid,
+}
+
+impl ResumeContext {
+    fn from_execution(execution: &WorkExecution) -> Option<Self> {
+        serde_json::from_value(execution.request_payload.get(RESUME_CONTEXT_KEY)?.clone()).ok()
+    }
+
+    fn attach(&self, execution: &mut WorkExecution) {
+        if let Some(object) = execution.request_payload.as_object_mut() {
+            object.insert(
+                RESUME_CONTEXT_KEY.to_string(),
+                serde_json::to_value(self).unwrap_or_else(|_| json!({})),
+            );
+        }
+    }
+}
+
+/// Random identity of this Conductor process.  An execution owned by another
+/// process (a previous run, before a restart) can be resumed; one owned by
+/// this process is never taken over by its own reconciler.
+fn process_instance_id() -> Uuid {
+    static PROCESS: std::sync::OnceLock<Uuid> = std::sync::OnceLock::new();
+    *PROCESS.get_or_init(Uuid::new_v4)
+}
+
+/// Reconcile executions that stopped heart-beating for `claim_ttl_seconds`.
+///
+/// An execution whose Refiner job was submitted by another (earlier) process
+/// and whose resume context was persisted is returned for resumption: the
+/// job may well have finished or still be running, and failing it would skip
+/// independent validation, the health window and rollback.  Everything else
+/// that is stale (no job yet, a pre-upgrade execution without context, or a
+/// stuck execution of this very process) is marked failed as before.
 async fn reconcile_stale_executions(
     repository: &dyn ConductorRepository,
     config: &ConductorConfig,
     event_callback: Option<&ExecutionEventCallback>,
-) -> Result<usize> {
+) -> Result<(usize, Vec<WorkExecution>)> {
     let now = crate::models::now_utc();
     let stale_after = ChronoDuration::seconds(config.execution.claim_ttl_seconds.max(60) as i64);
     let executions = repository.list_active_work_executions().await?;
     let mut reconciled = 0;
+    let mut resumable = Vec::new();
 
     for mut execution in executions {
         if execution.status.is_terminal() || execution.updated_at + stale_after > now {
+            continue;
+        }
+        if execution.refiner_job_id.is_some()
+            && ResumeContext::from_execution(&execution)
+                .is_some_and(|context| context.process != process_instance_id())
+        {
+            resumable.push(execution);
             continue;
         }
 
@@ -109,7 +166,153 @@ async fn reconcile_stale_executions(
         reconciled += 1;
     }
 
-    Ok(reconciled)
+    Ok((reconciled, resumable))
+}
+
+/// Resume an execution whose job an earlier Conductor process submitted:
+/// re-attach to the Refiner job (which may already be finished), then run
+/// the normal post-job pipeline ([`complete_refiner_execution`]).
+async fn resume_interrupted_execution(
+    repository: &dyn ConductorRepository,
+    config: &ConductorConfig,
+    mut execution: WorkExecution,
+    event_callback: Option<&ExecutionEventCallback>,
+) -> Result<WorkExecution> {
+    let (Some(refiner_job_id), Some(mut resume)) = (
+        execution.refiner_job_id.clone(),
+        ResumeContext::from_execution(&execution),
+    ) else {
+        return Err(anyhow!("execution {} is not resumable", execution.id));
+    };
+    let mut item = match repository.get_work_item(execution.work_item_id).await? {
+        Some(item) if item.last_execution_id == Some(execution.id) => item,
+        _ => {
+            execution.error = Some(
+                "execution was interrupted by a Conductor restart and its work item has moved on"
+                    .to_string(),
+            );
+            execution.mark_status(ExecutionStatus::Failure);
+            repository.upsert_work_execution(&execution).await?;
+            return Ok(execution);
+        }
+    };
+
+    // Take ownership first, so this process's reconciler leaves it alone
+    // and another process sees a fresh heartbeat.
+    let previous_process = resume.process;
+    resume.process = process_instance_id();
+    resume.attach(&mut execution);
+    execution.updated_at = crate::models::now_utc();
+    repository.upsert_work_execution(&execution).await?;
+    item.notes.push(format!(
+        "{} Conductor resumed execution {} (Refiner job {}) after a restart",
+        crate::models::now_utc().to_rfc3339(),
+        execution.id,
+        refiner_job_id
+    ));
+    repository.save_work_item(&mut item).await?;
+    emit_execution_event(
+        event_callback,
+        "execution.resumed",
+        format!(
+            "resumed Refiner job {} for {} after a Conductor restart",
+            refiner_job_id, item.title
+        ),
+        Some(&item),
+        Some(&execution),
+        Some(execution.status.as_str()),
+        json!({
+            "refiner_job_id": refiner_job_id,
+            "previous_process": previous_process,
+        }),
+    );
+
+    let services = repository.list_service_snapshots().await?;
+    let target_service = item.target_service.as_deref().and_then(|target| {
+        services
+            .iter()
+            .find(|service| service.service_key == target)
+    });
+    let client = match build_refiner_client(
+        config
+            .integrations
+            .refiner
+            .timeout_seconds
+            .max(config.execution.refiner_operation_timeout_seconds),
+    ) {
+        Ok(client) => client,
+        Err(error) => {
+            return finalize_execution_failure(
+                repository,
+                &mut item,
+                &mut execution,
+                event_callback,
+                error.to_string(),
+            )
+            .await;
+        }
+    };
+    let refiner_base_url = match refiner_base_url(&client, config, &services).await {
+        Ok(value) => value,
+        Err(error) => {
+            return finalize_execution_failure(
+                repository,
+                &mut item,
+                &mut execution,
+                event_callback,
+                error.to_string(),
+            )
+            .await;
+        }
+    };
+    if let Err(error) = login_refiner_if_configured(&client, config, &refiner_base_url).await {
+        return finalize_execution_failure(
+            repository,
+            &mut item,
+            &mut execution,
+            event_callback,
+            error.to_string(),
+        )
+        .await;
+    }
+    let terminal = match poll_refiner_job(
+        &client,
+        config,
+        &refiner_base_url,
+        refiner_job_id.as_str(),
+        &mut item,
+        &mut execution,
+        repository,
+        event_callback,
+    )
+    .await
+    {
+        Ok(detail) => detail,
+        Err(error) => {
+            return finalize_execution_failure(
+                repository,
+                &mut item,
+                &mut execution,
+                event_callback,
+                error.to_string(),
+            )
+            .await;
+        }
+    };
+    complete_refiner_execution(
+        repository,
+        config,
+        &mut item,
+        execution,
+        event_callback,
+        &client,
+        &refiner_base_url,
+        &refiner_job_id,
+        target_service,
+        &resume,
+        terminal,
+    )
+    .await
 }
 
 fn emit_event(callback: Option<&ExecutionEventCallback>, event: ConductorEvent) {
@@ -170,7 +373,15 @@ pub async fn run_execution_cycle(
         return Ok(Vec::new());
     }
 
-    reconcile_stale_executions(repository, config, event_callback).await?;
+    let (_, resumable) = reconcile_stale_executions(repository, config, event_callback).await?;
+    let mut executed = Vec::new();
+    // Finish executions a previous Conductor process left behind before
+    // claiming new work; they still count against execution capacity.
+    for execution in resumable {
+        executed.push(
+            resume_interrupted_execution(repository, config, execution, event_callback).await?,
+        );
+    }
 
     let work_items = repository
         .claim_scheduled_work_items(
@@ -180,7 +391,6 @@ pub async fn run_execution_cycle(
             config.execution.claim_ttl_seconds,
         )
         .await?;
-    let mut executed = Vec::new();
     for item in work_items {
         executed.push(dispatch_claimed_work_item(repository, config, item, event_callback).await?);
     }
@@ -930,6 +1140,16 @@ async fn dispatch_claimed_work_item_inner(
         "estimate_response": execution.latest_payload.get("estimate_response").cloned().unwrap_or_else(|| json!({})),
         "submit_response": submit_response,
     });
+    // Persist what the post-job pipeline needs, so a restarted Conductor can
+    // resume validation, safety checks and rollback for this job.
+    let resume = ResumeContext {
+        required_verifications: policy.required_verifications.clone(),
+        requires_live_protected_readiness,
+        safety_contract: safety_contract.clone(),
+        safety_baseline: safety_baseline.clone(),
+        process: process_instance_id(),
+    };
+    resume.attach(&mut execution);
     repository.upsert_work_execution(&execution).await?;
     emit_execution_event(
         event_callback,
@@ -977,6 +1197,44 @@ async fn dispatch_claimed_work_item_inner(
         }
     };
 
+    complete_refiner_execution(
+        repository,
+        config,
+        item,
+        execution,
+        event_callback,
+        &client,
+        &refiner_base_url,
+        &refiner_job_id,
+        target_service,
+        &resume,
+        terminal,
+    )
+    .await
+}
+
+/// Post-job pipeline for a Refiner execution: Refiner verification,
+/// independent validation of the produced commit, protected-rollout health
+/// window and rollback, then stage promotion or failure.
+///
+/// Called both by the normal dispatch path and when a restarted Conductor
+/// resumes an execution whose job it had already submitted
+/// ([`resume_interrupted_execution`]), so the safety contract is applied in
+/// both cases.
+#[allow(clippy::too_many_arguments)]
+async fn complete_refiner_execution(
+    repository: &dyn ConductorRepository,
+    config: &ConductorConfig,
+    item: &mut WorkItem,
+    mut execution: WorkExecution,
+    event_callback: Option<&ExecutionEventCallback>,
+    client: &Client,
+    refiner_base_url: &str,
+    refiner_job_id: &str,
+    target_service: Option<&ServiceSnapshot>,
+    resume: &ResumeContext,
+    terminal: Value,
+) -> Result<WorkExecution> {
     execution.mark_status(ExecutionStatus::Verifying);
     let current_stage = item.delivery_stage;
     let current_rollout = item.rollout_strategy;
@@ -993,7 +1251,7 @@ async fn dispatch_claimed_work_item_inner(
     let independent_validation = run_independent_validation_with_heartbeat(
         &config.validation,
         target_service,
-        &policy.required_verifications,
+        &resume.required_verifications,
         &produced_change,
         config.discovery.github.token.as_deref(),
         &mut execution,
@@ -1034,7 +1292,7 @@ async fn dispatch_claimed_work_item_inner(
     let mut safety_post_rollout = json!({"required": false});
     let mut rollback = json!({"attempted": false});
     let refiner_completed = refiner_effective_status(&terminal) == "completed";
-    if requires_live_protected_readiness && refiner_completed {
+    if resume.requires_live_protected_readiness && refiner_completed {
         safety_post_rollout = run_safety_health_window(config, target_service).await;
         if let Some(object) = verification.as_object_mut() {
             object.insert(
@@ -1043,7 +1301,7 @@ async fn dispatch_claimed_work_item_inner(
             );
         }
     }
-    if requires_live_protected_readiness {
+    if resume.requires_live_protected_readiness {
         let rollout_evidence =
             protected_rollout_evidence(item, &execution.request_payload, &terminal);
         if let Some(object) = verification.as_object_mut() {
@@ -1067,7 +1325,7 @@ async fn dispatch_claimed_work_item_inner(
         .get("passed")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if requires_live_protected_readiness
+    if resume.requires_live_protected_readiness
         && safety_post_rollout.get("passed").and_then(Value::as_bool) == Some(false)
     {
         verification_passed = false;
@@ -1081,7 +1339,7 @@ async fn dispatch_claimed_work_item_inner(
             }
         }
     }
-    if !verification_passed && requires_live_protected_readiness {
+    if !verification_passed && resume.requires_live_protected_readiness {
         if let Some(commit_sha) = extract_commit_sha(&terminal) {
             rollback = automatic_rollback(
                 &client,
@@ -1117,8 +1375,8 @@ async fn dispatch_claimed_work_item_inner(
         "independent_validation": serde_json::to_value(&independent_validation)
             .unwrap_or_else(|_| json!({})),
         "safety": {
-            "contract": safety_contract,
-            "baseline": safety_baseline,
+            "contract": resume.safety_contract.clone(),
+            "baseline": resume.safety_baseline.clone(),
             "post_rollout": safety_post_rollout,
             "rollback": rollback,
         }
@@ -4759,7 +5017,7 @@ mod tests {
         });
 
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        let reconciled = reconcile_stale_executions(repository.as_ref(), &config, None)
+        let (reconciled, _) = reconcile_stale_executions(repository.as_ref(), &config, None)
             .await
             .expect("reconcile active executions");
         assert_eq!(
@@ -4837,7 +5095,7 @@ mod tests {
         });
 
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        let reconciled = reconcile_stale_executions(repository.as_ref(), &config, None)
+        let (reconciled, _) = reconcile_stale_executions(repository.as_ref(), &config, None)
             .await
             .expect("reconcile active executions");
         assert_eq!(
@@ -5184,6 +5442,123 @@ mod tests {
         assert_eq!(fallback.branch.as_deref(), Some("conductor/requested"));
         assert!(fallback.has_identity());
         assert!(!produced_change(&json!({}), &json!({})).has_identity());
+    }
+
+    /// An execution left behind by an earlier Conductor process: item in
+    /// operation, Refiner job submitted, heartbeat older than the claim TTL.
+    async fn interrupted_execution(
+        repository: &MemoryRepository,
+        resume_context: bool,
+        process: Uuid,
+    ) -> (WorkItem, WorkExecution) {
+        let mut item = operator_race_item();
+        item.status = WorkStatus::InOperation;
+        let mut execution = WorkExecution::new(
+            item.id,
+            item.target_service.clone(),
+            item.delivery_stage,
+            item.rollout_strategy,
+        );
+        execution.refiner_job_id = Some("job-123".to_string());
+        execution.mark_status(ExecutionStatus::Running);
+        execution.request_payload = json!({"work_branch": "conductor/stabilize-release-gate"});
+        if resume_context {
+            ResumeContext {
+                required_verifications: Vec::new(),
+                requires_live_protected_readiness: false,
+                safety_contract: json!({"required": false}),
+                safety_baseline: json!({"required": false}),
+                process,
+            }
+            .attach(&mut execution);
+        }
+        execution.updated_at = crate::models::now_utc() - ChronoDuration::hours(2);
+        item.touch_execution(execution.id, json!({}));
+        repository.upsert_work_item(&item).await.expect("item");
+        repository
+            .upsert_work_execution(&execution)
+            .await
+            .expect("execution");
+        (item, execution)
+    }
+
+    /// CONDUCTOR-G07: after a restart, an execution whose job was submitted
+    /// used to be marked failed without asking Refiner, skipping validation
+    /// and promotion.  It is now resumed and finished.
+    #[tokio::test]
+    async fn execution_cycle_resumes_an_execution_interrupted_by_a_restart() {
+        let (refiner_url, handle) = spawn_mock_refiner_execution_surface().await;
+        let repository = Arc::new(MemoryRepository::new());
+        let (item, execution) = interrupted_execution(&repository, true, Uuid::new_v4()).await;
+        let mut config = ConductorConfig::default();
+        config.integrations.refiner.base_url = Some(refiner_url);
+        config.integrations.refiner.timeout_seconds = 2;
+        config.validation.enabled = false;
+        config.validation.require_success = false;
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let callback: ExecutionEventCallback =
+            Arc::new(move |event| sink.lock().unwrap().push(event.event_type));
+        let executed = run_execution_cycle(repository.as_ref(), &config, Some(&callback))
+            .await
+            .expect("cycle");
+        assert_eq!(executed.len(), 1);
+        assert_eq!(executed[0].id, execution.id);
+        assert_eq!(executed[0].status, ExecutionStatus::Success);
+
+        let stored = repository.get_work_item(item.id).await.unwrap().unwrap();
+        assert!(stored.stage_is_validated(DeliveryStage::Development));
+        assert_eq!(stored.delivery_stage, DeliveryStage::Testing);
+        assert!(
+            stored
+                .notes
+                .iter()
+                .any(|note| note.contains("resumed execution"))
+        );
+        let recorded = events.lock().unwrap().clone();
+        assert!(recorded.iter().any(|event| event == "execution.resumed"));
+        assert!(
+            !recorded
+                .iter()
+                .any(|event| event == "execution.stale_reconciled")
+        );
+        let stored_execution = repository
+            .list_work_executions_for_item(item.id, 10)
+            .await
+            .unwrap();
+        assert_eq!(stored_execution[0].status, ExecutionStatus::Success);
+        assert_eq!(
+            ResumeContext::from_execution(&stored_execution[0]).map(|context| context.process),
+            Some(process_instance_id())
+        );
+        handle.abort();
+    }
+
+    /// Executions without a resume context (submitted before this change)
+    /// and stuck executions of this very process keep the old behaviour.
+    #[tokio::test]
+    async fn stale_execution_without_resume_context_is_still_failed() {
+        for (resume_context, process) in [(false, Uuid::new_v4()), (true, process_instance_id())] {
+            let repository = Arc::new(MemoryRepository::new());
+            let (item, execution) =
+                interrupted_execution(&repository, resume_context, process).await;
+            let config = ConductorConfig::default();
+            let (reconciled, resumable) =
+                reconcile_stale_executions(repository.as_ref(), &config, None)
+                    .await
+                    .expect("reconcile");
+            assert_eq!(reconciled, 1);
+            assert!(resumable.is_empty());
+            let stored = repository.get_work_item(item.id).await.unwrap().unwrap();
+            assert_eq!(stored.status, WorkStatus::Failure);
+            let executions = repository
+                .list_work_executions_for_item(item.id, 10)
+                .await
+                .unwrap();
+            assert_eq!(executions[0].id, execution.id);
+            assert_eq!(executions[0].status, ExecutionStatus::Failure);
+        }
     }
 
     #[tokio::test]
