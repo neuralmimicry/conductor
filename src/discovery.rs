@@ -93,6 +93,9 @@ struct RepositorySignals {
     has_container: bool,
     has_kubernetes_manifests: bool,
     has_tests: bool,
+    /// What proved the test baseline (first match only), for example
+    /// `rust_inline_tests:src/lib.rs`.  Empty when no test signal was found.
+    test_evidence: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -511,6 +514,12 @@ impl MutableRepository {
         );
         self.metadata
             .insert("has_tests".to_string(), Value::Bool(self.has_tests));
+        if !repository.signals.test_evidence.is_empty() {
+            self.metadata.insert(
+                "test_evidence".to_string(),
+                json!(repository.signals.test_evidence),
+            );
+        }
         promote_criticality(
             &mut self.criticality,
             &criticality_for_repository_name(&self.name),
@@ -1627,7 +1636,14 @@ fn analyze_repository(path: &Path, name: &str) -> RepositorySignals {
     }
 
     signals.has_container = path.join("Containerfile").exists() || path.join("Dockerfile").exists();
-    signals.has_tests = path.join("tests").exists() || path.join("test").exists();
+    signals.test_evidence = detect_test_evidence(
+        path,
+        cargo_toml.as_deref(),
+        pyproject_toml.as_deref(),
+        package_json.as_deref(),
+        cmake_lists.as_deref(),
+    );
+    signals.has_tests = !signals.test_evidence.is_empty();
     signals.has_kubernetes_manifests = path.join("k8s").exists()
         || path.join("charts").exists()
         || WalkDir::new(path)
@@ -1675,6 +1691,246 @@ fn analyze_repository(path: &Path, name: &str) -> RepositorySignals {
     signals.capabilities = capabilities.into_iter().collect();
     signals.manifests = manifests.into_iter().collect();
     signals
+}
+
+/// Bounds for the test-baseline scan so one very large checkout cannot stall
+/// discovery.
+const TEST_SCAN_MAX_DEPTH: usize = 6;
+const TEST_SCAN_MAX_ENTRIES: usize = 20_000;
+const TEST_SCAN_MAX_SOURCE_BYTES: u64 = 512 * 1024;
+/// Build output, dependency and VCS directories never prove a test baseline.
+const TEST_SCAN_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    "vendor",
+    "build",
+    "dist",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    "third_party",
+];
+/// Commands that show a CI workflow runs a test suite.
+const CI_TEST_COMMANDS: &[&str] = &[
+    "cargo test",
+    "cargo nextest",
+    "pytest",
+    "npm test",
+    "npm run test",
+    "yarn test",
+    "pnpm test",
+    "go test",
+    "ctest",
+    "make test",
+    "mvn test",
+    "gradle test",
+];
+
+/// Find evidence that a repository already has a test baseline.
+///
+/// The old check only looked for a top-level `tests/` or `test/` directory,
+/// so every Rust crate with inline `#[cfg(test)]` modules (Conductor, Gail,
+/// Tracey, AARNN) was flagged as lacking tests and fed an endless stream of
+/// "establish a test baseline" work.  This checks, cheapest first:
+///
+/// - test directories (`tests/`, `test/`, `spec/`, `__tests__/`);
+/// - manifests: Cargo `[[test]]`/`[dev-dependencies]`, pytest configuration,
+///   a real `scripts.test` or a Jest/Vitest/Mocha/Playwright dependency in
+///   `package.json`, CMake `enable_testing()`/`add_test()`;
+/// - test-runner config files (`pytest.ini`, `conftest.py`, `tox.ini`,
+///   `jest.config.*`, `vitest.config.*`, `.mocharc*`, `playwright.config.*`);
+/// - CI workflows that run a test command;
+/// - a bounded walk for test files: inline Rust tests, `test_*.py` and
+///   `*_test.py`, `*_test.go`, `*.test.*` and `*.spec.*` scripts, nested
+///   test directories and nested CMake test registration.
+///
+/// Returns the first matching signal(s); an empty result means none found.
+fn detect_test_evidence(
+    path: &Path,
+    cargo_toml: Option<&str>,
+    pyproject_toml: Option<&str>,
+    package_json: Option<&str>,
+    cmake_lists: Option<&str>,
+) -> Vec<String> {
+    let mut evidence = Vec::new();
+    for directory in ["tests", "test", "spec", "__tests__"] {
+        if path.join(directory).is_dir() {
+            evidence.push(format!("test_directory:{directory}/"));
+        }
+    }
+    if let Some(cargo) = cargo_toml {
+        if cargo.contains("[[test]]") {
+            evidence.push("cargo_manifest:[[test]]".to_string());
+        }
+        if cargo.contains("[dev-dependencies]") {
+            evidence.push("cargo_manifest:[dev-dependencies]".to_string());
+        }
+    }
+    if pyproject_toml.is_some_and(|pyproject| pyproject.contains("pytest")) {
+        evidence.push("pyproject:pytest".to_string());
+    }
+    if let Some(package) = package_json.and_then(|text| serde_json::from_str::<Value>(text).ok()) {
+        if package
+            .pointer("/scripts/test")
+            .and_then(Value::as_str)
+            .is_some_and(|script| {
+                !script.contains("no test specified") && !script.trim().is_empty()
+            })
+        {
+            evidence.push("package_json:scripts.test".to_string());
+        }
+        for runner in ["jest", "vitest", "mocha", "@playwright/test", "ava", "tap"] {
+            if ["dependencies", "devDependencies"].iter().any(|section| {
+                package
+                    .get(section)
+                    .and_then(|deps| deps.get(runner))
+                    .is_some()
+            }) {
+                evidence.push(format!("package_json:{runner}"));
+            }
+        }
+    }
+    if cmake_lists.is_some_and(cmake_registers_tests) {
+        evidence.push("cmake:enable_testing".to_string());
+    }
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if is_test_runner_config(&name) {
+                evidence.push(format!("test_config:{name}"));
+            }
+        }
+    }
+    if path.join("setup.cfg").is_file()
+        && read_text_if_exists(&path.join("setup.cfg"))
+            .is_some_and(|text| text.contains("[tool:pytest]"))
+    {
+        evidence.push("test_config:setup.cfg".to_string());
+    }
+    if let Ok(workflows) = fs::read_dir(path.join(".github").join("workflows")) {
+        for workflow in workflows.flatten() {
+            let workflow_path = workflow.path();
+            let is_yaml = workflow_path
+                .extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|extension| matches!(extension, "yml" | "yaml"));
+            if is_yaml
+                && read_text_if_exists(&workflow_path).is_some_and(|text| {
+                    CI_TEST_COMMANDS
+                        .iter()
+                        .any(|command| text.contains(command))
+                })
+            {
+                evidence.push(format!(
+                    "ci_workflow:.github/workflows/{}",
+                    workflow.file_name().to_string_lossy()
+                ));
+            }
+        }
+    }
+    if !evidence.is_empty() {
+        evidence.sort();
+        evidence.dedup();
+        return evidence;
+    }
+
+    let walker = WalkDir::new(path)
+        .min_depth(1)
+        .max_depth(TEST_SCAN_MAX_DEPTH)
+        .into_iter()
+        .filter_entry(|entry| {
+            !(entry.file_type().is_dir()
+                && TEST_SCAN_SKIP_DIRS.contains(&entry.file_name().to_string_lossy().as_ref()))
+        })
+        .filter_map(|entry| entry.ok())
+        .take(TEST_SCAN_MAX_ENTRIES);
+    for entry in walker {
+        let relative = entry
+            .path()
+            .strip_prefix(path)
+            .unwrap_or(entry.path())
+            .to_string_lossy()
+            .to_string();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if entry.file_type().is_dir() {
+            if matches!(name.as_str(), "tests" | "test" | "__tests__") {
+                return vec![format!("test_directory:{relative}/")];
+            }
+            continue;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if let Some(kind) = test_file_kind(&name) {
+            return vec![format!("{kind}:{relative}")];
+        }
+        let small = entry
+            .metadata()
+            .is_ok_and(|metadata| metadata.len() <= TEST_SCAN_MAX_SOURCE_BYTES);
+        if !small {
+            continue;
+        }
+        if name.ends_with(".rs")
+            && read_text_if_exists(entry.path()).is_some_and(|text| {
+                text.contains("#[cfg(test)]")
+                    || text.contains("#[test]")
+                    || text.contains("#[tokio::test")
+            })
+        {
+            return vec![format!("rust_inline_tests:{relative}")];
+        }
+        if name == "CMakeLists.txt"
+            && read_text_if_exists(entry.path()).is_some_and(|text| cmake_registers_tests(&text))
+        {
+            return vec![format!("cmake:{relative}")];
+        }
+    }
+    Vec::new()
+}
+
+fn cmake_registers_tests(text: &str) -> bool {
+    text.contains("enable_testing")
+        || text.contains("add_test")
+        || text.contains("gtest_discover_tests")
+}
+
+fn is_test_runner_config(name: &str) -> bool {
+    matches!(
+        name,
+        "pytest.ini" | "conftest.py" | "tox.ini" | "noxfile.py" | "karma.conf.js"
+    ) || [
+        "jest.config.",
+        "vitest.config.",
+        ".mocharc",
+        "playwright.config.",
+        "cypress.config.",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+}
+
+/// Classify a file name that is a test by convention.
+fn test_file_kind(name: &str) -> Option<&'static str> {
+    if name.ends_with("_test.go") {
+        return Some("go_test_file");
+    }
+    if name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py")) {
+        return Some("python_test_file");
+    }
+    let script = [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"]
+        .iter()
+        .any(|extension| name.ends_with(extension));
+    if script && (name.contains(".test.") || name.contains(".spec.")) {
+        return Some("js_test_file");
+    }
+    if name == "conftest.py" {
+        return Some("python_test_file");
+    }
+    None
 }
 
 fn read_text_if_exists(path: &Path) -> Option<String> {
@@ -2809,6 +3065,170 @@ mod tests {
         assert_eq!(signals.language.as_deref(), Some("Rust"));
         assert!(signals.frameworks.contains(&"axum".to_string()));
         assert!(signals.has_container);
+    }
+
+    /// CONDUCTOR-G03: each layout below has a test baseline but no
+    /// top-level `tests/` directory, and was flagged before the fix.
+    #[test]
+    fn analyze_repository_detects_test_baselines_without_tests_directory() {
+        type Fixture = (
+            &'static str,
+            Vec<(&'static str, &'static str)>,
+            &'static str,
+        );
+        let fixtures: Vec<Fixture> = vec![
+            (
+                "rust inline tests",
+                vec![
+                    ("Cargo.toml", "[package]\nname='demo'\n"),
+                    ("src/main.rs", "fn main() {}\n"),
+                    (
+                        "src/planner.rs",
+                        "pub fn f() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n",
+                    ),
+                ],
+                "rust_inline_tests:",
+            ),
+            (
+                "rust tokio test only",
+                vec![
+                    ("Cargo.toml", "[package]\nname='demo'\n"),
+                    ("src/lib.rs", "#[tokio::test]\nasync fn t() {}\n"),
+                ],
+                "rust_inline_tests:",
+            ),
+            (
+                "cargo dev-dependencies",
+                vec![(
+                    "Cargo.toml",
+                    "[package]\nname='demo'\n[dev-dependencies]\ntempfile='3'\n",
+                )],
+                "cargo_manifest:[dev-dependencies]",
+            ),
+            (
+                "pytest file",
+                vec![
+                    ("requirements.txt", "flask\n"),
+                    ("refiner/test_runtime.py", "def test_x():\n    pass\n"),
+                ],
+                "python_test_file:",
+            ),
+            (
+                "pytest config",
+                vec![("pytest.ini", "[pytest]\n"), ("app.py", "print(1)\n")],
+                "test_config:pytest.ini",
+            ),
+            (
+                "go test file",
+                vec![
+                    ("go.mod", "module demo\n"),
+                    ("pkg/handler_test.go", "package pkg\n"),
+                ],
+                "go_test_file:",
+            ),
+            (
+                "jest config",
+                vec![
+                    ("package.json", "{\"name\":\"demo\"}"),
+                    ("jest.config.js", "module.exports = {};\n"),
+                ],
+                "test_config:jest.config.js",
+            ),
+            (
+                "package test script",
+                vec![(
+                    "package.json",
+                    "{\"name\":\"demo\",\"scripts\":{\"test\":\"vitest run\"}}",
+                )],
+                "package_json:scripts.test",
+            ),
+            (
+                "js spec file",
+                vec![
+                    ("package.json", "{\"name\":\"demo\"}"),
+                    ("src/app.spec.ts", "it('works', () => {});\n"),
+                ],
+                "js_test_file:",
+            ),
+            (
+                "cmake ctest",
+                vec![(
+                    "CMakeLists.txt",
+                    "project(demo)\nenable_testing()\nadd_test(NAME t COMMAND t)\n",
+                )],
+                "cmake:enable_testing",
+            ),
+            (
+                "nested cmake ctest",
+                vec![
+                    (
+                        "CMakeLists.txt",
+                        "project(demo)\nadd_subdirectory(server)\n",
+                    ),
+                    ("server/CMakeLists.txt", "add_test(NAME t COMMAND t)\n"),
+                ],
+                "cmake:server/CMakeLists.txt",
+            ),
+            (
+                "ci workflow",
+                vec![(
+                    ".github/workflows/ci.yml",
+                    "jobs:\n  test:\n    steps:\n      - run: cargo test --locked\n",
+                )],
+                "ci_workflow:.github/workflows/ci.yml",
+            ),
+            (
+                "nested java test dir",
+                vec![("src/test/java/AppTest.java", "class AppTest {}\n")],
+                "test_directory:src/test/",
+            ),
+        ];
+        for (label, files, expected) in fixtures {
+            let temp = tempdir().expect("tempdir");
+            for (relative, contents) in files {
+                let file = temp.path().join(relative);
+                fs::create_dir_all(file.parent().expect("parent")).expect("dirs");
+                fs::write(&file, contents).expect("file");
+            }
+            let signals = analyze_repository(temp.path(), "demo");
+            assert!(signals.has_tests, "{label}: no test baseline detected");
+            assert!(
+                signals.capabilities.contains(&"tests".to_string()),
+                "{label}: tests capability missing"
+            );
+            assert!(
+                signals
+                    .test_evidence
+                    .iter()
+                    .any(|evidence| evidence.starts_with(expected)),
+                "{label}: evidence {:?} lacks {expected}",
+                signals.test_evidence
+            );
+        }
+    }
+
+    #[test]
+    fn analyze_repository_reports_missing_tests_and_ignores_build_output() {
+        let temp = tempdir().expect("tempdir");
+        fs::write(temp.path().join("Cargo.toml"), "[package]\nname='demo'\n").expect("cargo");
+        fs::create_dir_all(temp.path().join("src")).expect("src");
+        fs::write(temp.path().join("src/main.rs"), "fn main() {}\n").expect("main");
+        // Test files inside dependency or build output do not count.
+        for skipped in ["target/debug/build", "node_modules/pkg", "vendor/dep"] {
+            let dir = temp.path().join(skipped);
+            fs::create_dir_all(&dir).expect("skipped dir");
+            fs::write(dir.join("lib.rs"), "#[test]\nfn t() {}\n").expect("skipped test");
+            fs::write(dir.join("x_test.go"), "package x\n").expect("skipped go");
+        }
+        fs::write(
+            temp.path().join("package.json"),
+            "{\"scripts\":{\"test\":\"echo \\\"Error: no test specified\\\" && exit 1\"}}",
+        )
+        .expect("default npm test script");
+        let signals = analyze_repository(temp.path(), "demo");
+        assert!(!signals.has_tests, "evidence: {:?}", signals.test_evidence);
+        assert!(signals.test_evidence.is_empty());
+        assert!(!signals.capabilities.contains(&"tests".to_string()));
     }
 
     #[test]
