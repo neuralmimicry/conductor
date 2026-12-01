@@ -1,2 +1,17 @@
 /target
 /data
+
+# project_solver ignore additions
+.refiner/
+.research_cache/
+.venv/
+project_solver_output/
+delivery_pipeline_output/
+node_modules/
+dist/
+build/
+.cache/
+.next/
+.nuxt/
+.turbo/
+coverage/
