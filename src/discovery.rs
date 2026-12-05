@@ -1226,7 +1226,13 @@ fn load_role_defaults(root: &Path) -> Result<BTreeMap<String, Map<String, Value>
         if !defaults_path.exists() {
             continue;
         }
-        let value = load_yaml_file_to_json(&defaults_path)?;
+        let value = match load_yaml_file_to_json(&defaults_path) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(path = %defaults_path.display(), error = %error, "skipping unparseable role defaults during discovery");
+                continue;
+            }
+        };
         if let Value::Object(map) = value {
             output.insert(entry.file_name().to_string_lossy().to_string(), map);
         }
@@ -1262,7 +1268,13 @@ fn load_global_vars(root: &Path) -> Result<BTreeMap<String, Value>> {
 
     let mut vars = BTreeMap::new();
     for path in files {
-        let value = load_yaml_file_to_json(&path)?;
+        let value = match load_yaml_file_to_json(&path) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), error = %error, "skipping unparseable Ansible variables during discovery");
+                continue;
+            }
+        };
         if let Value::Object(map) = value {
             for (key, value) in map {
                 vars.insert(key, value);
@@ -1299,13 +1311,48 @@ fn load_playbooks(root: &Path) -> Result<Vec<PlaybookDocument>> {
 
     let mut docs = Vec::new();
     for file in files {
-        let raw = fs::read_to_string(&file)?;
-        for document in serde_yaml::Deserializer::from_str(&raw) {
-            let value = Value::deserialize(document)?;
-            append_playbook_documents(root, &file, &value, &mut docs);
+        // One unparseable playbook must not fail the whole discovery cycle.
+        match load_yaml_documents(&file) {
+            Ok(values) => {
+                for value in &values {
+                    append_playbook_documents(root, &file, value, &mut docs);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(path = %file.display(), error = %error, "skipping unparseable Ansible playbook during discovery");
+            }
         }
     }
     Ok(docs)
+}
+
+/// Every YAML document in `path`, as JSON with YAML tags (`!unsafe`,
+/// `!vault`, ...) removed: a tagged scalar keeps its plain value.
+fn load_yaml_documents(path: &Path) -> Result<Vec<Value>> {
+    let raw = fs::read_to_string(path)?;
+    let mut values = Vec::new();
+    for document in serde_yaml::Deserializer::from_str(&raw) {
+        values.push(yaml_to_json(serde_yaml::Value::deserialize(document)?)?);
+    }
+    Ok(values)
+}
+
+/// Converts YAML to JSON. Ansible marks values with tags such as `!unsafe`
+/// (do not template) and `!vault` (encrypted); a JSON value has no tags, so
+/// the tag is dropped and the tagged value kept.
+fn yaml_to_json(value: serde_yaml::Value) -> Result<Value> {
+    fn untag(value: serde_yaml::Value) -> serde_yaml::Value {
+        use serde_yaml::Value as Y;
+        match value {
+            Y::Tagged(tagged) => untag(tagged.value),
+            Y::Sequence(items) => Y::Sequence(items.into_iter().map(untag).collect()),
+            Y::Mapping(map) => {
+                Y::Mapping(map.into_iter().map(|(k, v)| (untag(k), untag(v))).collect())
+            }
+            other => other,
+        }
+    }
+    Ok(serde_json::to_value(untag(value))?)
 }
 
 fn is_transient_sync_path(path: &Path) -> bool {
@@ -2023,7 +2070,7 @@ fn relative_path(root: &Path, path: &Path) -> String {
 
 fn load_yaml_file_to_json(path: &Path) -> Result<Value> {
     let raw = fs::read_to_string(path)?;
-    Ok(serde_yaml::from_str(&raw)?)
+    yaml_to_json(serde_yaml::from_str(&raw)?)
 }
 
 fn extract_hosts(value: &Value) -> Vec<String> {
@@ -3004,6 +3051,28 @@ mod tests {
     use super::*;
     use crate::config::ConductorConfig;
     use tempfile::tempdir;
+
+    #[test]
+    fn tagged_yaml_values_and_bad_files_do_not_fail_discovery() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(
+            root.join("tests/tagged.yml"),
+            "- name: tagged\n  hosts: localhost\n  vars:\n    line: !unsafe 'auth-url: {{ x }}'\n  tasks: []\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("broken.yml"), "- name: [unclosed\n").unwrap();
+        std::fs::write(
+            root.join("site.yml"),
+            "- name: ok\n  hosts: rk1\n  tasks: []\n",
+        )
+        .unwrap();
+        let docs = load_playbooks(root).expect("discovery keeps going");
+        assert!(!docs.is_empty(), "the parseable playbooks are still found");
+        let tagged = load_yaml_documents(&root.join("tests/tagged.yml")).unwrap();
+        assert_eq!(tagged[0][0]["vars"]["line"], json!("auth-url: {{ x }}"));
+    }
 
     #[test]
     fn service_key_is_extracted_from_playbook_name() {
