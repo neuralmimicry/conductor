@@ -34,9 +34,12 @@ Discovery maps the SwarmHPC role `ames_web` to service key `ames` (kind
 `host_service`, deployed as a native systemd service, repository `aarnn_rust`
 through the `aarnn_repo` hint, dependency `customers`). Variables come from the
 role defaults, then `ames_*` group vars, then play vars. The public URL defaults
-to the Refiner-hosted GUI `https://api.neuralmimicry.ai/ames/` (override with
-`ames_web_public_url`); no cluster-local URL is invented, and
-`ames_web_internal_url` is used when set.
+to AMES's own host `https://ames.neuralmimicry.ai/` (vega edge, Customers
+`service_access` gate; override with `ames_web_public_url`). No cluster-local URL
+is invented; `ames_web_internal_url` (set in the `ames_web` role defaults, for
+example `http://192.168.1.63:8096`) is the internal endpoint, and the probe uses
+`integrations.ames.base_url`, then that, then the public host. Prometheus jobs
+named `ames_web` (or `ames-web`) are attributed to the service.
 
 The probe reads `/healthz` and `/readyz` concurrently without a token: both ok is
 healthy, live but not ready is degraded, and a transport failure is unreachable.

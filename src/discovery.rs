@@ -35,8 +35,9 @@ const DISCOVERY_PROBE_CONCURRENCY: usize = 8;
 /// Ansible role that installs AMES web (`ames-web`, built from aarnn_rust) as
 /// a native systemd service on a Centriq host.
 const AMES_ROLE: &str = "ames_web";
-/// Public AMES GUI, served through Refiner, the single public API origin.
-const AMES_DEFAULT_PUBLIC_URL: &str = "https://api.neuralmimicry.ai/ames/";
+/// Public AMES GUI: its own host on the vega edge, behind the Customers
+/// `service_access` gate (like Conductor, OctoBot and AARNN).
+const AMES_DEFAULT_PUBLIC_URL: &str = "https://ames.neuralmimicry.ai/";
 /// AMES validates bearer and session tokens against Customers.
 const AMES_DEPENDENCIES: &[&str] = &["customers"];
 
@@ -937,8 +938,8 @@ fn collect_services(
                     )
                 });
                 // Ansible precedence: role defaults, then group_vars, then
-                // play vars.  The Refiner-hosted GUI and the Customers
-                // dependency are part of the service contract, not inferred.
+                // play vars.  The public host and the Customers dependency
+                // are part of the service contract, not inferred.
                 let mut vars = role_defaults.get(role).cloned().unwrap_or_default();
                 overlay_map(&mut vars, &relevant_global_vars(global_vars, "ames"));
                 overlay_map(&mut vars, &playbook.vars);
@@ -997,7 +998,7 @@ fn collect_services(
 
 /// Map the `ames_web` role's own URL variables onto the keys
 /// [`MutableService::finalize`] reads, and default the public URL to the
-/// Refiner-hosted GUI.  No cluster-local URL is synthesised: AMES is not a
+/// AMES host.  No cluster-local URL is synthesised: AMES is not a
 /// Kubernetes service, so its probe uses `integrations.ames.base_url`, then an
 /// explicit `ames_web_internal_url`, then the public URL.
 fn ames_url_vars(vars: &mut Map<String, Value>) {
@@ -3589,12 +3590,12 @@ mod ames_discovery_tests {
         assert_eq!(service.role_name, AMES_ROLE);
         assert_eq!(service.playbooks, vec!["ames_web_site.yml".to_string()]);
         assert_eq!(service.host_targets, vec!["ames_web".to_string()]);
-        // A native service: no invented cluster-local endpoint; the GUI is
-        // published through Refiner.
+        // A native service: no invented cluster-local endpoint; the GUI has
+        // its own gated host on the edge.
         assert_eq!(service.internal_url, None);
         assert_eq!(
             service.public_url.as_deref(),
-            Some("https://api.neuralmimicry.ai/ames")
+            Some("https://ames.neuralmimicry.ai")
         );
         assert_eq!(
             service.repo_path.as_deref(),
@@ -3653,7 +3654,7 @@ mod ames_discovery_tests {
         let service = ames_service(
             &ConductorConfig::default(),
             serde_json::from_value(json!({
-                "ames_web_public_url": "https://api.neuralmimicry.ai/ames-preview/"
+                "ames_web_public_url": "https://ames-preview.neuralmimicry.ai/"
             }))
             .unwrap(),
             &defaults,
@@ -3665,7 +3666,7 @@ mod ames_discovery_tests {
         );
         assert_eq!(
             service.public_url.as_deref(),
-            Some("https://api.neuralmimicry.ai/ames-preview")
+            Some("https://ames-preview.neuralmimicry.ai")
         );
         assert_eq!(
             service.repo_url.as_deref(),

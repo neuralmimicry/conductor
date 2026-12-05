@@ -136,7 +136,7 @@ mod tests {
     }
 
     /// AMES (FPAA circuits) is linked beside the other estate surfaces, at
-    /// its Refiner-hosted public GUI.
+    /// its own gated public host.
     #[test]
     fn dashboard_links_the_ames_gui() {
         let page = render_dashboard("Conductor", "1.0");
@@ -146,9 +146,7 @@ mod tests {
             .expect("nav actions");
         let nav = &DASHBOARD_HTML[nav_start..];
         let nav = &nav[..nav.find("</div>").expect("nav end")];
-        assert!(
-            nav.contains("<a class=\"site-nav-link\" href=\"https://api.neuralmimicry.ai/ames/\"")
-        );
+        assert!(nav.contains("<a class=\"site-nav-link\" href=\"https://ames.neuralmimicry.ai/\""));
         assert!(nav.contains(">AMES</a>"));
     }
 
