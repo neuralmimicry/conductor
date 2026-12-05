@@ -24,3 +24,28 @@ After rollout, POST the existing administrator discovery endpoint, then inspect
 `GET /api/v1/services`, `/api/v1/repositories` and `/api/v1/topology`. Each product
 must appear once with its own probe endpoint and source repository. A missing
 source checkout is not a reason to fabricate a branch or runtime observation.
+
+## AMES (not a business product)
+
+AMES web (`ames-web`, FPAA circuit provenance, SPICE, waveforms, PCB layouts and
+FPAA capacity) is an internal estate service, so it is not in the business
+product catalogue and does not use the shared `/readyz` identity contract.
+Discovery maps the SwarmHPC role `ames_web` to service key `ames` (kind
+`host_service`, deployed as a native systemd service, repository `aarnn_rust`
+through the `aarnn_repo` hint, dependency `customers`). Variables come from the
+role defaults, then `ames_*` group vars, then play vars. The public URL defaults
+to the Refiner-hosted GUI `https://api.neuralmimicry.ai/ames/` (override with
+`ames_web_public_url`); no cluster-local URL is invented, and
+`ames_web_internal_url` is used when set.
+
+The probe reads `/healthz` and `/readyz` concurrently without a token: both ok is
+healthy, live but not ready is degraded, and a transport failure is unreachable.
+Only when `integrations.ames.bearer_token` (`AMES_BEARER_TOKEN`, a Customers
+service-account token with `ames:observe`) is set does it also read
+`/api/ames/v1/capacity` into the probe metrics; a failure there is recorded as
+`capacity_state: unavailable` and never fails the probe.
+
+FPAA recommendations from the estate capacity planner (`[manual-procurement]`
+titles, `plan.kind` `hardware_procurement`, `pcb_fabrication` or
+`circuit_change`) are ordinary work items. The `manual-procurement` blocked
+action keyword keeps them out of every approval, scheduling and execution path.

@@ -133,6 +133,11 @@ pub struct IntegrationsConfig {
     pub continuum: ExternalServiceConfig,
     pub refiner: ExternalServiceConfig,
     pub aarnn: ExternalServiceConfig,
+    /// AMES web (`ames-web`): FPAA circuit provenance, SPICE/PCB views and
+    /// FPAA capacity.  `/healthz` and `/readyz` are unauthenticated; the
+    /// optional bearer (a Customers-issued service-account token with
+    /// `ames:observe`) is sent only to `/api/ames/v1/capacity`.
+    pub ames: ExternalServiceConfig,
     pub ollama: ExternalServiceConfig,
     pub grafana: ExternalServiceConfig,
     pub prometheus: ExternalServiceConfig,
@@ -595,6 +600,7 @@ impl Default for IntegrationsConfig {
             continuum: ExternalServiceConfig::default(),
             refiner: ExternalServiceConfig::default(),
             aarnn: ExternalServiceConfig::default(),
+            ames: ExternalServiceConfig::default(),
             ollama: ExternalServiceConfig::default(),
             grafana: ExternalServiceConfig::default(),
             prometheus: ExternalServiceConfig::default(),
@@ -994,6 +1000,7 @@ impl ConductorConfig {
         normalize_external_service(&mut self.integrations.continuum);
         normalize_external_service(&mut self.integrations.refiner);
         normalize_external_service(&mut self.integrations.aarnn);
+        normalize_external_service(&mut self.integrations.ames);
         normalize_external_service(&mut self.integrations.ollama);
         normalize_external_service(&mut self.integrations.grafana);
         normalize_external_service(&mut self.integrations.prometheus);
@@ -1565,5 +1572,63 @@ mod recovery_config_tests {
                 "accepted invalid target: {target}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod ames_config_tests {
+    use super::*;
+
+    #[test]
+    fn ames_integration_defaults_like_the_other_services() {
+        let config = ConductorConfig::default();
+        assert!(config.integrations.ames.enabled);
+        assert_eq!(config.integrations.ames.base_url, None);
+        assert_eq!(config.integrations.ames.bearer_token, None);
+        assert_eq!(config.integrations.ames.timeout_seconds, 5);
+    }
+
+    /// The block swarmhpc renders: values are normalised like every other
+    /// HTTP integration, and an unset variable becomes `None`, not `""`.
+    #[test]
+    fn ames_integration_parses_the_rendered_block() {
+        let mut config: ConductorConfig = serde_yaml::from_str(
+            r#"
+integrations:
+  ames:
+    enabled: true
+    base_url: " http://192.168.1.63:8096/ "
+    bearer_token: "service-account-token"
+    timeout_seconds: 0
+"#,
+        )
+        .expect("parse");
+        config.normalize().expect("normalize");
+        let ames = &config.integrations.ames;
+        assert!(ames.enabled);
+        assert_eq!(ames.base_url.as_deref(), Some("http://192.168.1.63:8096"));
+        assert_eq!(ames.bearer_token.as_deref(), Some("service-account-token"));
+        assert_eq!(ames.timeout_seconds, 5);
+
+        let mut unset: ConductorConfig = serde_yaml::from_str(
+            "integrations:\n  ames:\n    base_url: \"\"\n    bearer_token: \"\"\n    timeout_seconds: 5\n",
+        )
+        .expect("parse");
+        unset.normalize().expect("normalize");
+        assert_eq!(unset.integrations.ames.base_url, None);
+        assert_eq!(unset.integrations.ames.bearer_token, None);
+    }
+
+    #[test]
+    fn shipped_config_declares_the_ames_integration() {
+        let raw =
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("config/conductor.yaml"))
+                .expect("shipped config");
+        let shipped: serde_yaml::Value = serde_yaml::from_str(&raw).expect("yaml");
+        let ames = &shipped["integrations"]["ames"];
+        assert_eq!(ames["enabled"], serde_yaml::Value::Bool(true));
+        assert_eq!(ames["base_url"].as_str(), Some("${AMES_BASE_URL}"));
+        assert_eq!(ames["bearer_token"].as_str(), Some("${AMES_BEARER_TOKEN}"));
+        assert_eq!(ames["timeout_seconds"].as_u64(), Some(5));
     }
 }

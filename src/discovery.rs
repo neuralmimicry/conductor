@@ -32,6 +32,14 @@ pub struct DiscoveryOutput {
 
 const DISCOVERY_PROBE_CONCURRENCY: usize = 8;
 
+/// Ansible role that installs AMES web (`ames-web`, built from aarnn_rust) as
+/// a native systemd service on a Centriq host.
+const AMES_ROLE: &str = "ames_web";
+/// Public AMES GUI, served through Refiner, the single public API origin.
+const AMES_DEFAULT_PUBLIC_URL: &str = "https://api.neuralmimicry.ai/ames/";
+/// AMES validates bearer and session tokens against Customers.
+const AMES_DEPENDENCIES: &[&str] = &["customers"];
+
 #[derive(Clone, Debug)]
 struct PlaybookDocument {
     file_name: String,
@@ -919,6 +927,28 @@ fn collect_services(
                 entry.absorb(&playbook.file_name, &playbook.hosts, &vars, &imported);
                 continue;
             }
+            if role == AMES_ROLE {
+                let entry = entries.entry("ames".to_string()).or_insert_with(|| {
+                    MutableService::new(
+                        "ames",
+                        friendly_name("ames"),
+                        kind_for_service("ames", AMES_ROLE),
+                        AMES_ROLE,
+                    )
+                });
+                // Ansible precedence: role defaults, then group_vars, then
+                // play vars.  The Refiner-hosted GUI and the Customers
+                // dependency are part of the service contract, not inferred.
+                let mut vars = role_defaults.get(role).cloned().unwrap_or_default();
+                overlay_map(&mut vars, &relevant_global_vars(global_vars, "ames"));
+                overlay_map(&mut vars, &playbook.vars);
+                ames_url_vars(&mut vars);
+                entry
+                    .dependencies
+                    .extend(AMES_DEPENDENCIES.iter().map(|value| value.to_string()));
+                entry.absorb(&playbook.file_name, &playbook.hosts, &vars, &imported);
+                continue;
+            }
 
             if let Some(service_key) = service_key_from_role(role) {
                 let entry = entries.entry(service_key.clone()).or_insert_with(|| {
@@ -963,6 +993,27 @@ fn collect_services(
         .into_values()
         .map(|entry| entry.finalize(config, inventory, local_repositories))
         .collect()
+}
+
+/// Map the `ames_web` role's own URL variables onto the keys
+/// [`MutableService::finalize`] reads, and default the public URL to the
+/// Refiner-hosted GUI.  No cluster-local URL is synthesised: AMES is not a
+/// Kubernetes service, so its probe uses `integrations.ames.base_url`, then an
+/// explicit `ames_web_internal_url`, then the public URL.
+fn ames_url_vars(vars: &mut Map<String, Value>) {
+    if pick_string(vars, &["continuum_tenant_ames_internal_url"]).is_none()
+        && let Some(url) = pick_string(vars, &["ames_web_internal_url"])
+    {
+        vars.insert(
+            "continuum_tenant_ames_internal_url".to_string(),
+            Value::String(url),
+        );
+    }
+    if pick_string(vars, &["ames_public_base_url"]).is_none() {
+        let url = pick_string(vars, &["ames_web_public_url"])
+            .unwrap_or_else(|| AMES_DEFAULT_PUBLIC_URL.to_string());
+        vars.insert("ames_public_base_url".to_string(), Value::String(url));
+    }
 }
 
 fn deployment_automation_service(
@@ -2037,6 +2088,7 @@ fn kind_for_service(service_key: &str, role: &str) -> String {
     match service_key {
         "conductor" | "continuum" => "control_plane".to_string(),
         "tracey" => "host_agent".to_string(),
+        "ames" => "host_service".to_string(),
         "swarmhpc" => "deployment_automation".to_string(),
         "postgres" => "database".to_string(),
         "shared-storage" => "storage".to_string(),
@@ -2054,6 +2106,7 @@ fn friendly_name(service_key: &str) -> String {
         "continuum" => "Continuum".to_string(),
         "refiner" => "Refiner".to_string(),
         "aarnn" => "AARNN".to_string(),
+        "ames" => "AMES".to_string(),
         "swarmhpc" => "SwarmHPC".to_string(),
         "nmchain" => "NMChain".to_string(),
         "nmstt" => "NMSTT".to_string(),
@@ -2096,6 +2149,9 @@ fn relevant_global_vars(all: &BTreeMap<String, Value>, service_key: &str) -> Map
             ]);
         }
         "gail" => prefixes.push("continuum_shared_ollama".to_string()),
+        // Not the shared auth prefixes: they carry Customers' public URL,
+        // which would be mistaken for AMES's own.
+        "ames" => prefixes.push("ames_".to_string()),
         _ => {}
     }
 
@@ -2332,6 +2388,17 @@ fn infer_capabilities(
             .into_iter()
             .map(ToString::to_string),
         ),
+        "ames" => capabilities.extend(
+            [
+                "fpaa_circuit_synthesis",
+                "circuit_provenance",
+                "spice_simulation",
+                "pcb_layout",
+                "fpaa_capacity",
+            ]
+            .into_iter()
+            .map(ToString::to_string),
+        ),
         "conductor" => capabilities.extend(
             [
                 "improvement_planning",
@@ -2507,7 +2574,8 @@ fn repo_hint(config: &ConductorConfig, service_key: &str) -> Option<PathBuf> {
         "tracey" => Some(config.discovery.repo_hints.tracey_repo.clone()),
         "continuum" => Some(config.discovery.repo_hints.continuum_repo.clone()),
         "refiner" => Some(config.discovery.repo_hints.refiner_repo.clone()),
-        "aarnn" => Some(config.discovery.repo_hints.aarnn_repo.clone()),
+        // AMES web is a crate and binary in the aarnn_rust workspace.
+        "aarnn" | "ames" => Some(config.discovery.repo_hints.aarnn_repo.clone()),
         _ => None,
     }
 }
@@ -2697,6 +2765,11 @@ fn service_repository_key(
 }
 
 fn service_repo_aliases(service_key: &str) -> Vec<String> {
+    // AMES ships from aarnn_rust.  A bare "ames" alias would suffix-match
+    // unrelated repositories (for example "games"), so it has none.
+    if service_key == "ames" {
+        return vec!["aarnn_rust".to_string()];
+    }
     let mut aliases = vec![service_key.to_string()];
     match service_key {
         "continuum" => aliases.push("nmc".to_string()),
@@ -2726,7 +2799,7 @@ fn deployment_automation_repo_root(ansible_root: &Path) -> Option<PathBuf> {
 
 fn deployment_type_for_service(service: &ServiceSnapshot) -> String {
     match service.kind.as_str() {
-        "host_agent" => "host_managed".to_string(),
+        "host_agent" | "host_service" => "host_managed".to_string(),
         "control_plane" if service.namespace.is_some() => "kubernetes_control_plane".to_string(),
         _ if service.namespace.is_some() || service.service_name.is_some() => {
             "kubernetes".to_string()
@@ -2758,6 +2831,7 @@ fn purpose_for_service(service: &ServiceSnapshot) -> String {
         "gail" => "llm_orchestration_gateway".to_string(),
         "tracey" => "telemetry_and_runtime_analysis".to_string(),
         "aarnn" => "neuromorphic_runtime".to_string(),
+        "ames" => "fpaa_circuit_synthesis_and_provenance".to_string(),
         "swarmhpc" => "deployment_automation_and_rollout".to_string(),
         "shared-storage" => "shared_persistent_storage".to_string(),
         "customers" => "identity_and_session_service".to_string(),
@@ -3465,6 +3539,162 @@ mod tracey_discovery_tests {
         assert_eq!(
             service.repo_url.as_deref(),
             Some("https://github.com/neuralmimicry/tracey.git")
+        );
+    }
+}
+
+#[cfg(test)]
+mod ames_discovery_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn ames_playbook(vars: Map<String, Value>) -> Vec<PlaybookDocument> {
+        vec![PlaybookDocument {
+            file_name: "ames_web_site.yml".into(),
+            hosts: vec!["ames_web".into()],
+            roles: vec![AMES_ROLE.into()],
+            vars,
+            import_playbook: None,
+        }]
+    }
+
+    fn ames_service(
+        config: &ConductorConfig,
+        play_vars: Map<String, Value>,
+        defaults: &BTreeMap<String, Map<String, Value>>,
+        globals: &BTreeMap<String, Value>,
+    ) -> ServiceSnapshot {
+        let services = collect_services(
+            config,
+            &ames_playbook(play_vars),
+            defaults,
+            globals,
+            &InventoryIndex::default(),
+            &[],
+        );
+        assert_eq!(services.len(), 1, "the role yields exactly one service");
+        services.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn ames_web_role_is_discovered_as_the_ames_host_service() {
+        let repo = tempdir().expect("aarnn_rust checkout");
+        let mut config = ConductorConfig::default();
+        config.discovery.repo_hints.aarnn_repo = repo.path().to_path_buf();
+        let service = ames_service(&config, Map::new(), &BTreeMap::new(), &BTreeMap::new());
+
+        assert_eq!(service.service_key, "ames");
+        assert_eq!(service.display_name, "AMES");
+        assert_eq!(service.kind, "host_service");
+        assert_eq!(service.role_name, AMES_ROLE);
+        assert_eq!(service.playbooks, vec!["ames_web_site.yml".to_string()]);
+        assert_eq!(service.host_targets, vec!["ames_web".to_string()]);
+        // A native service: no invented cluster-local endpoint; the GUI is
+        // published through Refiner.
+        assert_eq!(service.internal_url, None);
+        assert_eq!(
+            service.public_url.as_deref(),
+            Some("https://api.neuralmimicry.ai/ames")
+        );
+        assert_eq!(
+            service.repo_path.as_deref(),
+            Some(repo.path().to_string_lossy().as_ref())
+        );
+        for capability in [
+            "fpaa_circuit_synthesis",
+            "circuit_provenance",
+            "spice_simulation",
+            "pcb_layout",
+            "fpaa_capacity",
+            "ingress",
+            "local_repo",
+        ] {
+            assert!(
+                service.capabilities.contains(&capability.to_string()),
+                "{capability}"
+            );
+        }
+        assert!(service.dependencies.contains(&"customers".to_string()));
+        assert_eq!(deployment_type_for_service(&service), "host_managed");
+        assert_eq!(runtime_type_for_service(&service), "http_service");
+        assert_eq!(
+            purpose_for_service(&service),
+            "fpaa_circuit_synthesis_and_provenance"
+        );
+        assert_ne!(criticality_for_service(&service), "critical");
+        // AMES is an internal estate service, not a business-suite product
+        // with the shared `/readyz` identity contract.
+        assert!(business_product("ames").is_none());
+        assert_eq!(service_repo_aliases("ames"), vec!["aarnn_rust".to_string()]);
+    }
+
+    #[test]
+    fn ames_urls_follow_role_defaults_then_group_vars_then_play_vars() {
+        let defaults = BTreeMap::from([(
+            AMES_ROLE.to_string(),
+            serde_json::from_value(json!({
+                "ames_web_port": 8096,
+                "ames_web_internal_url": "http://127.0.0.1:8096",
+                "ames_web_repo_url": "https://github.com/neuralmimicry/aarnn_rust.git"
+            }))
+            .unwrap(),
+        )]);
+        let globals = BTreeMap::from([
+            (
+                "ames_web_internal_url".to_string(),
+                json!("http://192.168.1.63:8096/"),
+            ),
+            // Shared auth variables are not AMES's own coordinates.
+            (
+                "continuum_shared_auth_api_public_base_url".to_string(),
+                json!("https://api.neuralmimicry.ai/auth"),
+            ),
+        ]);
+        let service = ames_service(
+            &ConductorConfig::default(),
+            serde_json::from_value(json!({
+                "ames_web_public_url": "https://api.neuralmimicry.ai/ames-preview/"
+            }))
+            .unwrap(),
+            &defaults,
+            &globals,
+        );
+        assert_eq!(
+            service.internal_url.as_deref(),
+            Some("http://192.168.1.63:8096")
+        );
+        assert_eq!(
+            service.public_url.as_deref(),
+            Some("https://api.neuralmimicry.ai/ames-preview")
+        );
+        assert_eq!(
+            service.repo_url.as_deref(),
+            Some("https://github.com/neuralmimicry/aarnn_rust.git")
+        );
+        assert_eq!(service.raw_defaults["ames_web_port"], json!(8096));
+    }
+
+    /// Discovery turns an AMES transport failure into `unreachable`, not the
+    /// generic `degraded`.
+    #[tokio::test]
+    async fn unreachable_ames_is_classified_as_unreachable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let mut config = ConductorConfig::default();
+        config.integrations.ames.base_url = Some(base_url);
+        let service = ames_service(&config, Map::new(), &BTreeMap::new(), &BTreeMap::new());
+
+        let error = probe_service(
+            &crate::integrations::build_http_client(2).unwrap(),
+            &config,
+            &service,
+        )
+        .await
+        .expect_err("nothing is listening");
+        assert_eq!(
+            classify_probe_error(&error.to_string()),
+            ServiceHealth::Unreachable
         );
     }
 }

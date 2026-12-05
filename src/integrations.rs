@@ -304,6 +304,7 @@ async fn probe_service_unbounded(
         "continuum" => probe_continuum(client, config, service).await,
         "refiner" => probe_refiner(client, config, service).await,
         "aarnn" => probe_aarnn(client, config, service).await,
+        "ames" => probe_ames(client, config, service).await,
         "swarmhpc" => probe_swarmhpc(config, service).await,
         "ollama" => probe_ollama(client, config, service).await,
         "grafana" => probe_grafana(client, config, service).await,
@@ -337,6 +338,7 @@ fn resolve_http_external_config<'a>(
         "continuum" => &config.integrations.continuum,
         "refiner" => &config.integrations.refiner,
         "aarnn" => &config.integrations.aarnn,
+        "ames" => &config.integrations.ames,
         "ollama" => &config.integrations.ollama,
         "grafana" => &config.integrations.grafana,
         "prometheus" => &config.integrations.prometheus,
@@ -931,6 +933,136 @@ async fn probe_aarnn(
             "activity": activity,
         }),
         health: ServiceHealth::Healthy,
+    })
+}
+
+const AMES_HEALTH_PATH: &str = "/healthz";
+const AMES_READINESS_PATH: &str = "/readyz";
+const AMES_CAPACITY_PATH: &str = "/api/ames/v1/capacity";
+
+/// One bounded GET against AMES.  `/healthz` and `/readyz` are
+/// unauthenticated by contract, so the bearer is passed only for the
+/// capacity summary.  A transport failure (refused, reset, timed out) is
+/// reported as `unreachable:` so discovery's error classification maps it to
+/// [`ServiceHealth::Unreachable`]; HTTP errors keep `decode_json`'s
+/// `not_found:`/`unauthorized:`/`upstream_error:` prefixes.  Messages never
+/// contain the token: it travels only in the Authorization header.
+async fn ames_get(
+    client: &Client,
+    base_url: &str,
+    path: &str,
+    bearer_token: Option<&str>,
+    timeout: Duration,
+) -> Result<Value> {
+    let mut request = client
+        .get(format!("{}{}", base_url.trim_end_matches('/'), path))
+        .timeout(timeout);
+    if let Some(token) = bearer_token {
+        request = request.bearer_auth(token);
+    }
+    match request.send().await {
+        Ok(response) => decode_json(response)
+            .await
+            .map_err(|error| anyhow!("AMES {path}: {error}")),
+        // `{:#}` keeps the cause chain (for example "Connection refused").
+        Err(error) => Err(anyhow!(
+            "unreachable: AMES {path}: {:#}",
+            anyhow::Error::from(error.without_url())
+        )),
+    }
+}
+
+/// `{"ok":true}` / `{"ready":true}` / `{"status":"ok"|"ready"}`; a 2xx body
+/// without any of these flags counts as positive.
+fn ames_flag_is_positive(body: &Value) -> bool {
+    if let Some(ok) = body.get("ok").and_then(Value::as_bool) {
+        return ok;
+    }
+    if let Some(ready) = body.get("ready").and_then(Value::as_bool) {
+        return ready;
+    }
+    match body.get("status").and_then(Value::as_str) {
+        Some(status) => matches!(
+            status.trim().to_ascii_lowercase().as_str(),
+            "ok" | "ready" | "healthy"
+        ),
+        None => true,
+    }
+}
+
+/// AMES web: liveness and readiness are read concurrently; live but not ready
+/// (for example, the circuit directory has not been scanned yet) is
+/// degraded.  When a bearer token is configured the FPAA capacity summary is
+/// read alongside them into the metrics; that optional call never fails the
+/// probe.  Every request is bounded by `integrations.ames.timeout_seconds`
+/// and the whole probe by `discovery.probe_deadline_seconds`.
+async fn probe_ames(
+    client: &Client,
+    config: &ConductorConfig,
+    service: &ServiceSnapshot,
+) -> Result<ProbeResult> {
+    let external = &config.integrations.ames;
+    let base_url =
+        resolve_base_url(service, external).ok_or_else(|| anyhow!("no AMES base URL available"))?;
+    let timeout = Duration::from_secs(external.timeout_seconds.max(1));
+    let token = external
+        .bearer_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let (health, readiness, capacity) = tokio::join!(
+        ames_get(client, &base_url, AMES_HEALTH_PATH, None, timeout),
+        ames_get(client, &base_url, AMES_READINESS_PATH, None, timeout),
+        async {
+            match token {
+                Some(token) => Some(
+                    ames_get(client, &base_url, AMES_CAPACITY_PATH, Some(token), timeout).await,
+                ),
+                None => None,
+            }
+        }
+    );
+    let health = health?;
+    let live = ames_flag_is_positive(&health);
+    let (readiness, readiness_error) = match readiness {
+        Ok(body) => (Some(body), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    let ready = readiness.as_ref().is_some_and(ames_flag_is_positive);
+    let (capacity, capacity_state, capacity_error) = match capacity {
+        None => (None, "not_configured", None),
+        Some(Ok(value)) => (Some(value), "retrieved", None),
+        Some(Err(error)) => (None, "unavailable", Some(error.to_string())),
+    };
+    let healthy = live && ready;
+    let summary = match (live, ready) {
+        (true, true) if capacity.is_some() => {
+            "AMES is live and ready; FPAA capacity retrieved".to_string()
+        }
+        (true, true) => "AMES is live and ready".to_string(),
+        (true, false) => {
+            "AMES is live but not ready (circuit directory not yet scanned or unavailable)"
+                .to_string()
+        }
+        (false, _) => "AMES liveness check reported a failure".to_string(),
+    };
+    Ok(ProbeResult {
+        endpoint: Some(base_url),
+        summary,
+        metrics: json!({
+            "health": health,
+            "readiness": readiness,
+            "ready": ready,
+            "readiness_error": readiness_error,
+            "capacity": capacity,
+            "capacity_state": capacity_state,
+            "capacity_error": capacity_error,
+        }),
+        health: if healthy {
+            ServiceHealth::Healthy
+        } else {
+            ServiceHealth::Degraded
+        },
     })
 }
 
@@ -2165,6 +2297,9 @@ fn infer_service_key_from_observability_name(name: &str) -> Option<String> {
         ("gail", "gail"),
         ("refiner", "refiner"),
         ("aarnn", "aarnn"),
+        // Not a bare "ames": it is a substring of unrelated names ("games").
+        ("ames-web", "ames"),
+        ("ames_web", "ames"),
         ("ollama", "ollama"),
         ("customers", "customers"),
         ("billing", "billing"),
@@ -3005,5 +3140,249 @@ mod business_product_probe_tests {
             .unwrap();
         assert_eq!(wrong_identity.health, ServiceHealth::Degraded);
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod ames_probe_tests {
+    use super::*;
+    use axum::{
+        Json, Router,
+        extract::State,
+        http::{HeaderMap, StatusCode},
+        response::{IntoResponse, Response},
+        routing::get,
+    };
+    use std::sync::{Arc, Mutex};
+
+    const OBSERVE_TOKEN: &str = "ames-observe-token";
+
+    /// Request path and Authorization header, in arrival order.
+    type RecordedRequests = Vec<(String, Option<String>)>;
+
+    #[derive(Clone)]
+    struct MockAmes {
+        ready: bool,
+        requests: Arc<Mutex<RecordedRequests>>,
+    }
+
+    impl MockAmes {
+        fn record(&self, path: &str, headers: &HeaderMap) {
+            let authorization = headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            self.requests
+                .lock()
+                .unwrap()
+                .push((path.to_string(), authorization));
+        }
+
+        fn requests(&self) -> RecordedRequests {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    async fn healthz(State(state): State<MockAmes>, headers: HeaderMap) -> Json<Value> {
+        state.record(AMES_HEALTH_PATH, &headers);
+        Json(json!({"ok": true}))
+    }
+
+    async fn readyz(State(state): State<MockAmes>, headers: HeaderMap) -> Response {
+        state.record(AMES_READINESS_PATH, &headers);
+        if state.ready {
+            Json(json!({"ok": true})).into_response()
+        } else {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"ok": false, "error": "circuit directory not scanned"})),
+            )
+                .into_response()
+        }
+    }
+
+    async fn capacity(State(state): State<MockAmes>, headers: HeaderMap) -> Response {
+        state.record(AMES_CAPACITY_PATH, &headers);
+        let expected = format!("Bearer {OBSERVE_TOKEN}");
+        if headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            == Some(expected.as_str())
+        {
+            Json(json!({"slots_total": 4, "slots_in_use": 1, "demand_unmet": 0})).into_response()
+        } else {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "ames:observe required"})),
+            )
+                .into_response()
+        }
+    }
+
+    async fn spawn_mock_ames(ready: bool) -> (String, MockAmes, tokio::task::JoinHandle<()>) {
+        let state = MockAmes {
+            ready,
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route(AMES_HEALTH_PATH, get(healthz))
+            .route(AMES_READINESS_PATH, get(readyz))
+            .route(AMES_CAPACITY_PATH, get(capacity))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (base_url, state, handle)
+    }
+
+    fn ames_service() -> ServiceSnapshot {
+        let now = crate::models::now_utc();
+        ServiceSnapshot {
+            service_key: "ames".into(),
+            display_name: "AMES".into(),
+            kind: "host_service".into(),
+            role_name: "ames_web".into(),
+            playbooks: vec!["ames_web_site.yml".into()],
+            host_targets: vec!["ames_web".into()],
+            hosts: vec![],
+            namespace: None,
+            service_name: None,
+            deployment_environment: None,
+            internal_url: None,
+            public_url: None,
+            repo_path: None,
+            repo_url: None,
+            repo_branch: None,
+            health: ServiceHealth::Unknown,
+            capabilities: vec![],
+            dependencies: vec![],
+            storage_paths: vec![],
+            raw_defaults: json!({}),
+            probe: json!({}),
+            discovered_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn ames_config(base_url: &str, bearer_token: Option<&str>) -> ConductorConfig {
+        let mut config = ConductorConfig::default();
+        config.integrations.ames.base_url = Some(base_url.to_string());
+        config.integrations.ames.bearer_token = bearer_token.map(str::to_string);
+        // The generic fallback is Continuum's config; AMES must never see it.
+        config.integrations.continuum.bearer_token = Some("continuum-secret".into());
+        config
+    }
+
+    #[tokio::test]
+    async fn ames_probe_is_healthy_and_sends_the_bearer_only_for_capacity() {
+        let (base_url, mock, server) = spawn_mock_ames(true).await;
+        let config = ames_config(&base_url, Some(OBSERVE_TOKEN));
+        assert!(std::ptr::eq(
+            resolve_http_external_config(&config, "ames"),
+            &config.integrations.ames
+        ));
+
+        let probe = probe_service(&build_http_client(2).unwrap(), &config, &ames_service())
+            .await
+            .expect("AMES probe");
+
+        assert_eq!(probe.health, ServiceHealth::Healthy);
+        assert_eq!(probe.endpoint.as_deref(), Some(base_url.as_str()));
+        assert_eq!(probe.metrics["health"]["ok"], true);
+        assert_eq!(probe.metrics["ready"], true);
+        assert_eq!(probe.metrics["capacity_state"], "retrieved");
+        assert_eq!(probe.metrics["capacity"]["slots_total"], 4);
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3);
+        for (path, authorization) in requests {
+            if path == AMES_CAPACITY_PATH {
+                assert_eq!(
+                    authorization.as_deref(),
+                    Some(format!("Bearer {OBSERVE_TOKEN}").as_str())
+                );
+            } else {
+                assert_eq!(authorization, None, "{path} is unauthenticated");
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ames_probe_is_degraded_when_live_but_not_ready() {
+        let (base_url, _mock, server) = spawn_mock_ames(false).await;
+        let config = ames_config(&base_url, Some("rejected-token"));
+
+        let probe = probe_service(&build_http_client(2).unwrap(), &config, &ames_service())
+            .await
+            .expect("a live service still yields a probe result");
+
+        assert_eq!(probe.health, ServiceHealth::Degraded);
+        assert!(probe.summary.contains("not ready"), "{}", probe.summary);
+        assert_eq!(probe.metrics["ready"], false);
+        let readiness_error = probe.metrics["readiness_error"].as_str().unwrap();
+        assert!(
+            readiness_error.contains("circuit directory not scanned"),
+            "{readiness_error}"
+        );
+        // A refused capacity read is recorded, never fatal, and never echoes
+        // the token.
+        assert_eq!(probe.metrics["capacity_state"], "unavailable");
+        assert_eq!(probe.metrics["capacity"], Value::Null);
+        let capacity_error = probe.metrics["capacity_error"].as_str().unwrap();
+        assert!(capacity_error.starts_with("AMES /api/ames/v1/capacity: forbidden"));
+        assert!(!probe.metrics.to_string().contains("rejected-token"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ames_probe_skips_capacity_without_a_bearer_token() {
+        let (base_url, mock, server) = spawn_mock_ames(true).await;
+        let config = ames_config(&base_url, Some("   "));
+
+        let probe = probe_service(&build_http_client(2).unwrap(), &config, &ames_service())
+            .await
+            .expect("AMES probe");
+
+        assert_eq!(probe.health, ServiceHealth::Healthy);
+        assert_eq!(probe.metrics["capacity_state"], "not_configured");
+        assert!(
+            mock.requests()
+                .iter()
+                .all(|(path, authorization)| path != AMES_CAPACITY_PATH && authorization.is_none())
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn ames_web_scrape_jobs_map_to_the_ames_service() {
+        for job in ["ames-web", "ames_web", "AMES-WEB-qc03"] {
+            assert_eq!(
+                infer_service_key_from_observability_name(job).as_deref(),
+                Some("ames"),
+                "{job}"
+            );
+        }
+        assert_eq!(infer_service_key_from_observability_name("games"), None);
+    }
+
+    #[tokio::test]
+    async fn ames_probe_reports_a_closed_port_as_unreachable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let config = ames_config(&base_url, Some(OBSERVE_TOKEN));
+
+        let error = probe_service(&build_http_client(2).unwrap(), &config, &ames_service())
+            .await
+            .expect_err("nothing is listening");
+
+        let message = error.to_string();
+        assert!(
+            message.starts_with("unreachable: AMES /healthz"),
+            "{message}"
+        );
+        assert!(!message.contains(OBSERVE_TOKEN));
     }
 }
