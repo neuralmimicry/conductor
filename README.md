@@ -8,7 +8,7 @@ Conductor is the open-source estate control-plane for NeuralMimicry — scanning
 
 ---
 
-Rust control-plane service for the NeuralMimicry stack. Conductor discovers the deployed topology from the SwarmHPC Ansible playbooks, scans the mounted NeuralMimicry repositories, optionally enriches that inventory from the GitHub organisation, probes the live service surfaces for Gail, Tracey, Continuum, Refiner, AARNN, Grafana, Prometheus, shared Postgres, and mounted shared storage, persists state in Postgres, and drives an improvement queue through an admin dashboard and API.
+Rust control-plane service for the NeuralMimicry stack. Conductor discovers the deployed topology from the SwarmHPC Ansible playbooks, scans the mounted NeuralMimicry repositories, optionally enriches that inventory from the GitHub organisation, probes the live service surfaces for Gail, Tracey, Continuum, Refiner, AARNN, AMES, Grafana, Prometheus, shared Postgres, and mounted shared storage, persists state in Postgres, and drives an improvement queue through an admin dashboard and API.
 
 Lifecycle placement is explicit:
 

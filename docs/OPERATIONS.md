@@ -23,6 +23,7 @@ Important environment variables:
 - `CONTINUUM_BASE_URL`
 - `REFINER_BASE_URL`
 - `AARNN_BASE_URL`
+- `AMES_BASE_URL` (AMES web, a native host service; for example `http://<centriq-host>:8096`) and `AMES_BEARER_TOKEN` (a Customers service-account token with `ames:observe`, used only to read `/api/ames/v1/capacity`; health and readiness are probed without it)
 - `GRAFANA_BASE_URL`
 - `PROMETHEUS_BASE_URL`
 - `POSTGRES_CONNECTION_STRING` when the shared estate Postgres instance should be probed independently of `CONDUCTOR_DATABASE_URL`

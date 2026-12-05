@@ -91,6 +91,14 @@ integrations:
     base_url: "${AARNN_BASE_URL}"
     bearer_token: "${AARNN_BEARER_TOKEN}"
     timeout_seconds: 10
+  # AMES web (FPAA circuit provenance), a native host service from aarnn_rust.
+  # /healthz and /readyz need no token; the bearer (ames:observe) is used only
+  # to read /api/ames/v1/capacity into the probe metrics.
+  ames:
+    enabled: true
+    base_url: "${AMES_BASE_URL}"
+    bearer_token: "${AMES_BEARER_TOKEN}"
+    timeout_seconds: 5
   grafana:
     enabled: true
     base_url: "${GRAFANA_BASE_URL}"

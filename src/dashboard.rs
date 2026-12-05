@@ -135,6 +135,21 @@ mod tests {
         assert!(!DASHBOARD_APP_JS.contains("eval("));
     }
 
+    /// AMES (FPAA circuits) is linked beside the other estate surfaces, at
+    /// its own gated public host.
+    #[test]
+    fn dashboard_links_the_ames_gui() {
+        let page = render_dashboard("Conductor", "1.0");
+        assert_eq!(page.status(), axum::http::StatusCode::OK);
+        let nav_start = DASHBOARD_HTML
+            .find("<div class=\"site-nav-actions\">")
+            .expect("nav actions");
+        let nav = &DASHBOARD_HTML[nav_start..];
+        let nav = &nav[..nav.find("</div>").expect("nav end")];
+        assert!(nav.contains("<a class=\"site-nav-link\" href=\"https://ames.neuralmimicry.ai/\""));
+        assert!(nav.contains(">AMES</a>"));
+    }
+
     /// The renderers that showed external data unescaped must be built from
     /// the escaping `html` template (see scripts/dashboard-render.test.mjs
     /// for the behavioural test).

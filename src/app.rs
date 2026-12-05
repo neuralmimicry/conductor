@@ -2993,6 +2993,213 @@ mod tests {
         );
     }
 
+    /// The estate capacity planner (swarmhpc `estate_capacity.py`) files FPAA
+    /// recommendations exactly like its other `[manual-procurement]` items.
+    /// Conductor stores them as sent, and policy keeps every automatic and
+    /// manual path from dispatching them: nothing reaches Refiner or Gail.
+    #[tokio::test]
+    async fn estate_capacity_fpaa_items_are_stored_and_never_dispatched() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let upstream = format!("http://{}", listener.local_addr().expect("addr"));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counter = connections.clone();
+        let sink = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+
+        let mut config = ConductorConfig::default();
+        config.security.admin_token = Some("secret".to_string());
+        config.security.allow_dashboard_without_token = false;
+        // The most permissive automatic path: without the administrator gate
+        // every item that policy does not block is approved and scheduled.
+        config.policy.require_admin_approval = false;
+        config.integrations.refiner.base_url = Some(upstream.clone());
+        config.integrations.gail.base_url = Some(upstream);
+        let repository = Arc::new(MemoryRepository::new());
+        let service = ConductorService::new(
+            config,
+            repository.clone(),
+            build_http_client(2).expect("client"),
+        );
+        let app = build_router(service.clone());
+
+        let fixtures = [
+            (
+                "pcb_fabrication",
+                "estate-capacity:fpaa:pcb:c-0007",
+                "[manual-procurement] Dedicated PCB for circuit c-0007 (stable reward gain on pika)",
+            ),
+            (
+                "circuit_change",
+                "estate-capacity:fpaa:circuit:l2-theta",
+                "[manual-procurement] Alternative FPAA circuit for l2/theta (c-0011 beats c-0004)",
+            ),
+        ];
+        let mut ids = Vec::new();
+        for (kind, dedupe_key, title) in fixtures {
+            // The planner's POST body, field for field.
+            let body = json!({
+                "title": title,
+                "summary": "Capacity planner rank 1: fpaa; est. £38, ease 4.0/5.",
+                "priority": 90,
+                "tags": ["capacity", "procurement", "manual", "fpaa"],
+                "plan": {"kind": kind, "recommendation": {"resource": "fpaa", "item": title}},
+                "dedupe_key": dedupe_key,
+                "source": "estate-capacity",
+                "status": "planned",
+                "target_service": null,
+                "verification_required": true,
+            });
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/work-items")
+                        .header("authorization", "Bearer secret")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::OK, "{kind}");
+            let created: serde_json::Value = serde_json::from_slice(
+                &to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("body"),
+            )
+            .expect("json");
+            let id: Uuid = created["id"].as_str().expect("id").parse().expect("uuid");
+
+            let stored = repository
+                .find_work_item_by_dedupe_key(dedupe_key)
+                .await
+                .expect("lookup")
+                .expect("stored");
+            assert_eq!(stored.id, id);
+            assert_eq!(stored.title, title);
+            assert_eq!(stored.source, "estate-capacity");
+            assert_eq!(stored.status, WorkStatus::Planned);
+            assert_eq!(stored.target_service, None);
+            assert_eq!(stored.priority, 90);
+            assert!(stored.verification_required);
+            assert!(!stored.execution_approved);
+            assert_eq!(stored.plan["kind"], kind);
+            assert_eq!(
+                stored.tags,
+                vec!["capacity", "procurement", "manual", "fpaa"]
+            );
+
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/work-items/{id}/policy-preview"))
+                        .header("authorization", "Bearer secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::OK);
+            let preview: serde_json::Value = serde_json::from_slice(
+                &to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("body"),
+            )
+            .expect("json");
+            assert_eq!(preview["policy"]["verdict"], "blocked", "{kind}");
+            assert!(
+                preview["policy"]["reasons"]
+                    .as_array()
+                    .expect("reasons")
+                    .iter()
+                    .any(|reason| reason.as_str().is_some_and(|value| {
+                        value.contains("blocked action keyword 'manual-procurement'")
+                    }))
+            );
+            ids.push(id);
+        }
+
+        // Automatic approval/scheduling and the executor skip them.  The
+        // executor is called directly: the service wrapper also sets the
+        // process-wide queue-depth gauge that the metrics test reads.
+        assert_eq!(service.run_ai_approval_cycle().await.expect("approval"), 0);
+        assert!(
+            crate::executor::run_execution_cycle(repository.as_ref(), &service.config, None)
+                .await
+                .expect("execution cycle")
+                .is_empty()
+        );
+        for id in &ids {
+            let item = repository
+                .get_work_item(*id)
+                .await
+                .expect("read")
+                .expect("item");
+            assert_eq!(item.status, WorkStatus::Planned);
+            assert!(!item.execution_approved);
+            assert!(
+                repository
+                    .list_work_executions_for_item(*id, 10)
+                    .await
+                    .expect("executions")
+                    .is_empty()
+            );
+        }
+
+        // Even an explicit administrator approval and a forced run stop at
+        // policy, before any Refiner submission.
+        let forced = ids[0];
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/work-items/{forced}"))
+                    .header("authorization", "Bearer secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"execution_approved": true}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let execution = service
+            .execute_work_item(forced, true)
+            .await
+            .expect("blocked execution record");
+        assert_eq!(execution.status, crate::models::ExecutionStatus::Blocked);
+        assert!(
+            execution
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("manual-procurement"))
+        );
+        assert_eq!(
+            repository
+                .get_work_item(forced)
+                .await
+                .expect("read")
+                .expect("item")
+                .status,
+            WorkStatus::OnHold
+        );
+
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            0,
+            "Refiner and Gail must never be contacted"
+        );
+        sink.abort();
+    }
+
     #[tokio::test]
     async fn work_items_endpoint_filters_and_returns_a_bounded_page() {
         let service = test_service();
