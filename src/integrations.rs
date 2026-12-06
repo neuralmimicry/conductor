@@ -2183,10 +2183,12 @@ pub async fn gail_plan_summary(
                     "include_configured": true,
                     "selection_mode": "best",
                     "max_candidates": 3,
-                    // Planning context includes the complete estate summary;
-                    // keep the platform minimum so a concise JSON response
-                    // is not truncated before it can be parsed.
-                    "max_tokens": 16_384,
+                    // Room for reasoning and a concise JSON answer, while
+                    // leaving most of the provider context for the estate
+                    // summary: Gail compacts the prompt into the context
+                    // left after `max_tokens` (at 16,384 only its 2,048-token
+                    // floor, which halved a ~4,000-token summary).
+                    "max_tokens": crate::GAIL_JSON_MAX_OUTPUT_TOKENS,
                     "temperature": 0.0,
                     "reasoning_effort": "medium",
                     "timeout_seconds": config.integrations.gail.timeout_seconds.max(30),

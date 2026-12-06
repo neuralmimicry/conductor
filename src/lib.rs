@@ -24,3 +24,21 @@ pub mod service;
 pub mod storage;
 pub mod trends;
 pub mod validation;
+
+/// Output budget for Gail calls that answer with a small JSON object
+/// (planner actions, approval verdicts): room for reasoning and the answer.
+///
+/// Gail reserves `max_tokens` out of the provider's context window and
+/// compacts the prompt into what is left, never below 2,048 tokens. The
+/// local llama.cpp pool runs 16,384-token windows, so asking for 16,384 here
+/// left the prompt only that floor and cut the estate summary or work item in
+/// the middle. 8,192 leaves about 8,000 tokens of prompt.
+pub const GAIL_JSON_MAX_OUTPUT_TOKENS: u32 = 8_192;
+
+// Checked at compile time against the local 16,384-token window: the
+// planner's estate summary runs to about 4,000 tokens, and a 256/512-token
+// cap once truncated reasoning before the JSON.
+const _: () = {
+    assert!(16_384 - GAIL_JSON_MAX_OUTPUT_TOKENS >= 6_000);
+    assert!(GAIL_JSON_MAX_OUTPUT_TOKENS >= 4_096);
+};

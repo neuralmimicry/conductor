@@ -16,12 +16,15 @@ use crate::{
     policy::policy_evaluation_to_value,
 };
 
-// Keep the platform minimum default for approval requests as well. The
-// response is a small JSON verdict, but the reviewer may spend tokens on
+// The response is a small JSON verdict, but the reviewer may spend tokens on
 // reasoning before emitting it; a 256/512-token cap was truncating valid
 // decisions for larger work-item contexts and left the scheduler permanently
-// blocked on approval parsing.
-const APPROVAL_REVIEW_MAX_OUTPUT_TOKENS: u32 = 16_384;
+// blocked on approval parsing. It must not be the whole context window
+// either: Gail reserves `max_tokens` out of the provider context (16,384 on
+// the local llama.cpp pool) and compacts the prompt into what is left, with a
+// 2,048-token floor. At 16,384 the reviewer saw at most 2,048 tokens of the
+// work item, cut in the middle.
+const APPROVAL_REVIEW_MAX_OUTPUT_TOKENS: u32 = crate::GAIL_JSON_MAX_OUTPUT_TOKENS;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AiApprovalDecision {
