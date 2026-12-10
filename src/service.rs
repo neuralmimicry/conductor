@@ -147,6 +147,17 @@ impl ConductorService {
         self.authorize_admin_with_token(headers, None)
     }
 
+    /// The intake client whose bearer token was supplied, if any.  Only
+    /// `POST /api/v1/work-items` consults this; every other route goes
+    /// through the admin and read checks, which never accept an intake
+    /// token.
+    pub fn intake_client(&self, headers: &HeaderMap) -> Option<&crate::config::IntakeToken> {
+        crate::intake::match_intake_token(
+            &self.config.security.intake_tokens,
+            crate::intake::bearer_token(headers),
+        )
+    }
+
     /// Require a configured secret for private research records and controls.
     /// General local-development routes may retain the existing no-token
     /// behaviour, but private project data must fail closed when unconfigured.

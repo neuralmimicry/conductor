@@ -16,6 +16,7 @@ Important environment variables:
 
 - `CONDUCTOR_DATABASE_URL`
 - `CONDUCTOR_ADMIN_TOKEN`
+- `CONDUCTOR_INTAKE_TOKEN_<CLIENT>` (for example `CONDUCTOR_INTAKE_TOKEN_AMES_DISCOVERY`): a least-privilege work-item intake token, see below
 - `CONDUCTOR_INSTANCE_ID`
 - `GITHUB_TOKEN` if GitHub organisation inventory enrichment should include authenticated access
 - `GAIL_BASE_URL`
@@ -38,6 +39,34 @@ Important environment variables:
 - `ATLASSIAN_CONFLUENCE_PARENT_PAGE_ID`
 
 Empty environment variables are normalized away, so leaving a variable unset does not create a broken empty-string URL.
+
+### Work-item intake tokens
+
+A service that only needs to file work items for a human (for example the AMES discovery loop filing hardware-in-the-loop windows) gets an intake token instead of the admin token:
+
+```yaml
+security:
+  intake_tokens:
+    - client_id: ames-discovery
+      token: "${CONDUCTOR_INTAKE_TOKEN_AMES_DISCOVERY}"
+      dedupe_key_prefix: "ames-hil:"
+      required_tags: [human-only]
+policy:
+  blocked_action_keywords:
+    - "human-only"   # keeps the approval loop from approving these items
+```
+
+Name the variable `CONDUCTOR_INTAKE_TOKEN_<CLIENT_ID>` (upper case, `-` as `_`). An entry whose variable is unset is disabled. Conductor refuses to start if an entry has no `client_id` (ASCII letters, digits, `-`, `_`, `.`) or no `dedupe_key_prefix`, misspells a field, reuses the admin token, or shares a token with another entry. Token values are compared in constant time and are never logged.
+
+An intake token is accepted only by `POST /api/v1/work-items`, and only when:
+
+- `dedupe_key` starts with the entry's `dedupe_key_prefix` (and is longer than it);
+- `execution_approved` and `admin_override` are false;
+- `status` is `on_hold` or `planned` (absent means `on_hold`). Neither can run: the executor claims only approved `scheduled` items. `scheduled`, `in_operation` and the terminal states are refused;
+- `verification_required` is not false and `validated_stages` is empty;
+- `tags` include every `required_tags` entry (case-insensitive, like policy keywords).
+
+Otherwise the request gets 403 and nothing is stored. Conductor records the item with `source: intake:<client_id>`, whatever the request says. A repeat with the same `dedupe_key` returns the stored item unchanged with 200, even if an operator has since approved or edited it, so client retries are safe. If the `dedupe_key` belongs to an item from any other source, the request gets 409 and that item is not touched. Every other route, reads included, answers an intake token with 401. When no admin token is configured Conductor stays open as before, but a request that presents an intake token is still held to these rules.
 
 Important discovery controls in `config/conductor.yaml`:
 
