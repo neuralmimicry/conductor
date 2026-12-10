@@ -163,6 +163,7 @@ Treated as the programme-management and documentation surface. Conductor can now
 
 - Read APIs are private by default and only become public if `allow_dashboard_without_token` is explicitly enabled.
 - Mutating APIs and manual loop triggers require the admin bearer token when configured.
+- Least-privilege intake tokens (`security.intake_tokens`) may only file held, unapproved work items under their own `dedupe_key` prefix through `POST /api/v1/work-items`; every other route rejects them (see `docs/OPERATIONS.md`).
 - Release gates are stage-aware: UAT and production require explicit approval when policy is enabled, and production requires a controlled rollout strategy.
 - Upstream bearer tokens are per-integration and remain out of source control.
 - Atlassian operations require explicit credentials and stay within the same admin-token boundary as other mutating Conductor APIs.

@@ -416,14 +416,50 @@ async fn preview_work_item_policy(
 async fn create_work_item(
     State(service): State<ConductorService>,
     headers: HeaderMap,
-    Json(request): Json<NewWorkItem>,
+    Json(mut request): Json<NewWorkItem>,
 ) -> ApiResult<Json<WorkItem>> {
-    service.authorize_admin(&headers)?;
+    // An intake token is always held to the intake rules, even where no
+    // admin token is configured; anything else needs the admin token.
+    let intake = service.intake_client(&headers).cloned();
+    if intake.is_none() {
+        service.authorize_admin(&headers)?;
+    }
     if request.title.trim().is_empty() {
         return Err(ApiError::bad_request("title must not be empty"));
     }
+    let Some(client) = intake else {
+        let item = WorkItem::from_new(request);
+        service.repository.upsert_work_item(&item).await?;
+        return Ok(Json(item));
+    };
+
+    let dedupe_key = crate::intake::admit_intake_work_item(&client, &mut request)?;
+    if let Some(existing) = service
+        .repository
+        .find_work_item_by_dedupe_key(&dedupe_key)
+        .await?
+    {
+        return crate::intake::existing_intake_item(&client, existing).map(Json);
+    }
     let item = WorkItem::from_new(request);
-    service.repository.upsert_work_item(&item).await?;
+    if let Err(error) = service.repository.upsert_work_item(&item).await {
+        // A concurrent retry may have stored the same dedupe_key first (the
+        // column is unique); answer as if this request had come second.
+        if let Some(existing) = service
+            .repository
+            .find_work_item_by_dedupe_key(&dedupe_key)
+            .await?
+        {
+            return crate::intake::existing_intake_item(&client, existing).map(Json);
+        }
+        return Err(error.into());
+    }
+    tracing::info!(
+        client_id = %client.client_id,
+        dedupe_key = %dedupe_key,
+        work_item_id = %item.id,
+        "intake work item filed"
+    );
     Ok(Json(item))
 }
 
@@ -4042,5 +4078,345 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    const INTAKE_TOKEN: &str = "intake-secret-ames";
+
+    fn intake_config(admin_token: Option<&str>) -> ConductorConfig {
+        let mut config = ConductorConfig::default();
+        config.security.admin_token = admin_token.map(str::to_string);
+        config.security.allow_dashboard_without_token = false;
+        config.security.intake_tokens = vec![crate::config::IntakeToken {
+            client_id: "ames-discovery".to_string(),
+            token: INTAKE_TOKEN.to_string(),
+            dedupe_key_prefix: "ames-hil:".to_string(),
+            required_tags: vec!["human-only".to_string()],
+        }];
+        config.normalize().expect("intake config");
+        config
+    }
+
+    fn intake_app(admin_token: Option<&str>) -> (Router, Arc<MemoryRepository>) {
+        let repository = Arc::new(MemoryRepository::new());
+        let service = ConductorService::new(
+            intake_config(admin_token),
+            repository.clone(),
+            build_http_client(2).expect("client"),
+        );
+        (build_router(service), repository)
+    }
+
+    /// The AMES discovery loop's POST body, field for field.
+    fn ames_hil_body(id: &str) -> serde_json::Value {
+        json!({
+            "title": format!("HIL window for circuit {id} on pika"),
+            "summary": "Attach the measured device and run the hardware-in-the-loop check.",
+            "dedupe_key": format!("ames-hil:{id}"),
+            "status": "on_hold",
+            "execution_approved": false,
+            "admin_override": false,
+            "verification_required": true,
+            "tags": ["ames", "hil-window", "human-only"],
+            "plan": {"kind": "hil_window", "circuit": id},
+        })
+    }
+
+    async fn send_json(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let request = match body {
+            Some(body) => request
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string())),
+            None => request.body(Body::empty()),
+        }
+        .unwrap();
+        let response = app.clone().oneshot(request).await.expect("response");
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn intake_token_files_a_held_human_only_work_item() {
+        let (app, repository) = intake_app(Some("secret"));
+        let mut body = ames_hil_body("c-0007");
+        // The client cannot choose its own source.
+        body["source"] = json!("manual");
+        let (status, created) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some(INTAKE_TOKEN),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let stored = repository
+            .find_work_item_by_dedupe_key("ames-hil:c-0007")
+            .await
+            .expect("lookup")
+            .expect("stored");
+        assert_eq!(created["id"], json!(stored.id));
+        assert_eq!(stored.source, "intake:ames-discovery");
+        assert_eq!(stored.status, WorkStatus::OnHold);
+        assert!(!stored.execution_approved);
+        assert!(!stored.admin_override);
+        assert!(stored.verification_required);
+        assert_eq!(stored.tags, vec!["ames", "hil-window", "human-only"]);
+
+        // An absent status is filed as on_hold; planned is also accepted.
+        let mut no_status = ames_hil_body("c-0008");
+        no_status.as_object_mut().unwrap().remove("status");
+        no_status
+            .as_object_mut()
+            .unwrap()
+            .remove("verification_required");
+        let (status, created) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some(INTAKE_TOKEN),
+            Some(no_status),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(created["status"], json!("on_hold"));
+        assert_eq!(created["verification_required"], json!(true));
+        let mut planned = ames_hil_body("c-0009");
+        planned["status"] = json!("planned");
+        let (status, created) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some(INTAKE_TOKEN),
+            Some(planned),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(created["status"], json!("planned"));
+    }
+
+    #[tokio::test]
+    async fn intake_token_is_refused_for_anything_that_could_run_or_escape_its_scope() {
+        let (app, repository) = intake_app(Some("secret"));
+        // Each case changes one field of the client's body; a JSON null
+        // deserialises as an absent field.
+        let cases = [
+            ("dedupe_key", json!("estate-capacity:fpaa:x")),
+            ("dedupe_key", json!("ames-hil:")),
+            ("dedupe_key", serde_json::Value::Null),
+            ("execution_approved", json!(true)),
+            ("admin_override", json!(true)),
+            ("status", json!("scheduled")),
+            ("status", json!("in_operation")),
+            ("status", json!("success")),
+            ("verification_required", json!(false)),
+            ("validated_stages", json!(["development"])),
+            ("tags", json!(["ames", "hil-window"])),
+        ];
+        for (field, value) in cases {
+            let name = format!("{field}={value}");
+            let mut body = ames_hil_body("c-0100");
+            body[field] = value;
+            let (status, error) = send_json(
+                &app,
+                "POST",
+                "/api/v1/work-items",
+                Some(INTAKE_TOKEN),
+                Some(body),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {error}");
+            assert!(
+                error["error"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("intake client 'ames-discovery'")),
+                "{name}: {error}"
+            );
+        }
+        assert!(
+            repository.list_work_items().await.expect("list").is_empty(),
+            "nothing stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn intake_repeat_returns_the_stored_item_unchanged() {
+        let (app, repository) = intake_app(Some("secret"));
+        let (status, first) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some(INTAKE_TOKEN),
+            Some(ames_hil_body("c-0200")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let id = first["id"].as_str().expect("id").to_string();
+
+        // An admin approves and schedules it; a later retry must not touch it.
+        let (status, _) = send_json(
+            &app,
+            "PATCH",
+            &format!("/api/v1/work-items/{id}"),
+            Some("secret"),
+            Some(json!({"execution_approved": true, "status": "scheduled"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let mut retry = ames_hil_body("c-0200");
+        retry["title"] = json!("retitled by a retry");
+        let (status, second) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some(INTAKE_TOKEN),
+            Some(retry),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(second["id"].as_str(), Some(id.as_str()));
+        let items = repository.list_work_items().await.expect("list");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "HIL window for circuit c-0200 on pika");
+        assert!(items[0].execution_approved);
+        assert_eq!(items[0].status, WorkStatus::Scheduled);
+    }
+
+    #[tokio::test]
+    async fn intake_dedupe_key_owned_by_another_source_is_a_conflict() {
+        let (app, repository) = intake_app(Some("secret"));
+        let mut admin_body = ames_hil_body("c-0300");
+        admin_body["title"] = json!("filed by an operator");
+        admin_body["execution_approved"] = json!(true);
+        admin_body["status"] = json!("scheduled");
+        let (status, _) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some("secret"),
+            Some(admin_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, error) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some(INTAKE_TOKEN),
+            Some(ames_hil_body("c-0300")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        let items = repository.list_work_items().await.expect("list");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "filed by an operator");
+        assert_eq!(items[0].source, "manual");
+        assert_eq!(items[0].status, WorkStatus::Scheduled);
+    }
+
+    #[tokio::test]
+    async fn intake_token_is_rejected_by_every_other_route() {
+        let (app, _repository) = intake_app(Some("secret"));
+        let (status, created) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some(INTAKE_TOKEN),
+            Some(ames_hil_body("c-0400")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let id = created["id"].as_str().expect("id");
+
+        for (method, uri, body) in [
+            (
+                "PATCH",
+                format!("/api/v1/work-items/{id}"),
+                Some(json!({"execution_approved": true})),
+            ),
+            (
+                "POST",
+                format!("/api/v1/work-items/{id}/execute"),
+                Some(json!({"force_schedule": true})),
+            ),
+            ("GET", format!("/api/v1/work-items/{id}"), None),
+            ("GET", "/api/v1/work-items".to_string(), None),
+            ("GET", "/api/v1/summary".to_string(), None),
+            ("POST", "/api/v1/execution/run".to_string(), None),
+            ("POST", "/api/v1/planning/run".to_string(), None),
+            ("GET", "/api/v1/research-projects".to_string(), None),
+        ] {
+            let (status, _) = send_json(&app, method, &uri, Some(INTAKE_TOKEN), body).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_and_unknown_tokens_keep_their_behaviour_with_intake_configured() {
+        let (app, repository) = intake_app(Some("secret"));
+        // The admin token is not held to the intake rules.
+        let mut admin_body = ames_hil_body("c-0500");
+        admin_body["execution_approved"] = json!(true);
+        admin_body["status"] = json!("scheduled");
+        let (status, created) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some("secret"),
+            Some(admin_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(created["source"], json!("manual"));
+        assert_eq!(created["execution_approved"], json!(true));
+
+        for token in [Some("intake-secret"), Some("unknown"), None] {
+            let (status, _) = send_json(
+                &app,
+                "POST",
+                "/api/v1/work-items",
+                token,
+                Some(ames_hil_body("c-0501")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{token:?}");
+        }
+        assert_eq!(repository.list_work_items().await.expect("list").len(), 1);
+    }
+
+    /// Without an admin token Conductor stays open as before, but a request
+    /// that presents an intake token is still held to the intake rules.
+    #[tokio::test]
+    async fn intake_rules_apply_even_without_an_admin_token() {
+        let (app, _repository) = intake_app(None);
+        let mut approved = ames_hil_body("c-0600");
+        approved["execution_approved"] = json!(true);
+        let (status, _) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some(INTAKE_TOKEN),
+            Some(approved.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send_json(&app, "POST", "/api/v1/work-items", None, Some(approved)).await;
+        assert_eq!(status, StatusCode::OK);
     }
 }
