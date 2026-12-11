@@ -4,8 +4,19 @@ server:
   dashboard_title: "NeuralMimicry Conductor"
 
 security:
+  # Holds conductor:control.  Compared in constant time.
   admin_token: "${CONDUCTOR_ADMIN_TOKEN}"
   allow_dashboard_without_token: false
+  # Customers service_access (conductor:observe / use / control).  Any other
+  # bearer is checked at this /api/session URL; unset (empty) turns it off.
+  # conductor:use may only file held, unapproved work items (in the key
+  # namespace customers:<user>:) and add traceability links.
+  customers_session_url: "${CONDUCTOR_CUSTOMERS_SESSION_URL}"
+  customers_service_key: conductor
+  customers_cache_ttl_seconds: 30
+  # Local development only.  With no admin token and no Customers session URL
+  # Conductor fails closed (503) unless this is true.
+  insecure_allow_unauthenticated: false
   # Least-privilege tokens that may only file held, unapproved work items
   # (POST /api/v1/work-items) under their own dedupe_key prefix; every other
   # route rejects them.  An entry whose variable is unset is disabled.
