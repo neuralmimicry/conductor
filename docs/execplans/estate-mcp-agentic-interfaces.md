@@ -767,7 +767,9 @@ The owner approves each stage transition.
 - [x] `2026-12-11 10:15Z` Read-only inventory: four survey agents (identity/finance/ledger/security; NMC/AARNN; swarmhpc infra/OctoBot; long-tail repos) plus a direct read of Conductor, Refiner and Gail. Key claims spot-verified: Customers authz and service-account TTL, AARNN auth default, NMC fallback, nmchain dev mode, Relay MCP calls, Tracey default, nmstt bind, NMIDE broker protocol versions.
 - [x] `2026-12-11 10:25Z` Checked MCP spec `2026-07-28`: authorization, transports, versioning and the Skills extension; rmcp 3.13.0; Python `mcp` 2.3.0.
 - [x] `2026-12-11 10:40Z` This ExecPlan written on branch `docs/estate-mcp-agentic-interfaces` (docs-only PR).
-- [!] `2026-12-11 10:40Z` Blocked on owner decisions D-001 to D-013 (section 14) before M0/M1 code PRs start.
+- [x] `2026-12-11 10:40Z` Blocked on owner decisions D-001 to D-013 (section 14) before M0/M1 code PRs start.
+- [x] `2026-12-11 12:20Z` **Owner approved every recommendation D-001 to D-013 as written** and asked for M0 hardening to start. The owner created DNS `mcp.neuralmimicry.ai` as a CNAME of `api.neuralmimicry.ai`. Checked 12:15Z: it resolves publicly to the vega address, vega answers 404 for the host (nginx default server), and the edge certificate has no SAN for it. Nothing is reachable through it until the M3 vhost, certificate and auth land (D-005).
+- [ ] M0 hardening started 12:20Z (section 9, M0 table): Python and secrets work, and the Rust/C++ services, run as two work streams.
 
 ## 11. Validation and acceptance
 
@@ -831,6 +833,8 @@ A milestone is complete only when its tests pass in CI and, where stated, in sta
 
 ## 14. Owner decisions required
 
+**Owner decision, 11 Dec 2026: every recommendation in this table is approved as written** (see the Decision Log, P-001).
+
 | ID | Decision | Recommendation |
 |---|---|---|
 | D-001 | Gail hosts the estate MCP hub as a separate `mcp-hub` role and Deployment; amend Conductor `TARGET_ARCHITECTURE.md` and the Gail README ("MCP owned by Refiner") so Refiner keeps its MCP client gateway and coding-agent loop | Yes |
@@ -873,7 +877,7 @@ A milestone is complete only when its tests pass in CI and, where stated, in sta
   - **(c) Gail `serve` hosting MCP in-process:** rejected. It brings MCP into the trading process's blast radius.
   - **(d) Gail running skill loops server-side:** rejected for now (D-002). It may be revisited for deterministic, non-LLM composite tools.
 
-  Status: awaiting owner approval. No code until then.
+  Status: **approved by the owner on 11 Dec 2026**, with every recommendation D-001 to D-013 as written. M0 started the same day. DNS for `mcp.neuralmimicry.ai` exists (CNAME of api); publishing it stays gated on M3 and the security review (D-005).
 
 ## 17. Outcomes & Retrospective
 
