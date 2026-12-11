@@ -18,8 +18,10 @@ use tower_http::services::ServeDir;
 use uuid::Uuid;
 
 use crate::{
+    auth::{AccessLevel, Caller},
     dashboard::render_dashboard,
     error::{ApiError, ApiResult},
+    intake::HeldFiler,
     models::{
         ConductorEvent, ConfluencePageLinkRequest, DeliveryStage, JiraIssueLinkRequest,
         NewResearchProject, NewTraceabilityLink, NewWorkItem, PublicResearchProject,
@@ -183,7 +185,7 @@ async fn summary(
     State(service): State<ConductorService>,
     headers: HeaderMap,
 ) -> ApiResult<Json<crate::models::DashboardSummary>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     Ok(Json(service.summary().await?))
 }
 
@@ -191,7 +193,7 @@ async fn host_recovery_status(
     State(service): State<ConductorService>,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     Ok(Json(service.host_recovery_status().await?))
 }
 
@@ -204,7 +206,7 @@ async fn maintenance_windows(
     State(service): State<ConductorService>,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     Ok(Json(service.maintenance_windows().await?))
 }
 
@@ -214,7 +216,7 @@ async fn decide_maintenance_window(
     Path(proposal_id): Path<String>,
     Json(request): Json<MaintenanceDecisionRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.require_configured_admin(&headers)?;
+    service.require_configured_admin(&headers).await?;
     Ok(Json(
         service
             .decide_maintenance_window(&proposal_id, &request.decision)
@@ -226,7 +228,7 @@ async fn services(
     State(service): State<ConductorService>,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     Ok(Json(
         serde_json::json!({"services": service.services().await?}),
     ))
@@ -236,7 +238,7 @@ async fn repositories(
     State(service): State<ConductorService>,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     Ok(Json(
         serde_json::json!({"repositories": service.repositories().await?}),
     ))
@@ -246,7 +248,7 @@ async fn findings(
     State(service): State<ConductorService>,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     Ok(Json(
         serde_json::json!({"findings": service.findings().await?}),
     ))
@@ -257,7 +259,7 @@ async fn get_finding(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     let finding = service
         .finding(id)
         .await?
@@ -270,7 +272,7 @@ async fn get_finding_evidence(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     service
         .finding(id)
         .await?
@@ -285,7 +287,7 @@ async fn get_finding_provenance(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     service
         .finding(id)
         .await?
@@ -299,7 +301,7 @@ async fn topology(
     State(service): State<ConductorService>,
     headers: HeaderMap,
 ) -> ApiResult<Json<crate::models::TopologyGraph>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     Ok(Json(service.topology().await?))
 }
 
@@ -307,7 +309,7 @@ async fn get_traceability_graph(
     State(service): State<ConductorService>,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     Ok(Json(serde_json::json!({
         "graph": service.traceability_graph().await?
     })))
@@ -318,7 +320,7 @@ async fn list_work_items(
     headers: HeaderMap,
     Query(query): Query<WorkItemsQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     let limit = query.limit.unwrap_or(100);
     let offset = query.offset.unwrap_or(0);
     if limit == 0 {
@@ -378,7 +380,7 @@ async fn get_work_item(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<WorkItem>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     let item = service
         .work_item(id)
         .await?
@@ -391,7 +393,7 @@ async fn preview_work_item_policy(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     let item = service
         .work_item(id)
         .await?
@@ -419,27 +421,36 @@ async fn create_work_item(
     Json(mut request): Json<NewWorkItem>,
 ) -> ApiResult<Json<WorkItem>> {
     // An intake token is always held to the intake rules, even where no
-    // admin token is configured; anything else needs the admin token.
-    let intake = service.intake_client(&headers).cloned();
-    if intake.is_none() {
-        service.authorize_admin(&headers)?;
-    }
+    // admin token is configured.  Anything else needs conductor:use; a
+    // caller without conductor:control is held to the same rules, in its own
+    // dedupe_key namespace.
+    let filer = match service.intake_client(&headers) {
+        Some(client) => Some(HeldFiler::for_intake(client)),
+        None => match service.authorize(&headers, AccessLevel::Use).await? {
+            caller if caller.has_control() => None,
+            Caller::Customers(principal) => Some(HeldFiler::for_customers(&principal)),
+            // Unreachable for a use route (OpenRead admits reads only), but
+            // anything unexpected is held rather than trusted.
+            _ => return Err(ApiError::unauthorized()),
+        },
+    };
     if request.title.trim().is_empty() {
         return Err(ApiError::bad_request("title must not be empty"));
     }
-    let Some(client) = intake else {
+    let Some(client) = filer else {
         let item = WorkItem::from_new(request);
         service.repository.upsert_work_item(&item).await?;
         return Ok(Json(item));
     };
 
-    let dedupe_key = crate::intake::admit_intake_work_item(&client, &mut request)?;
+    client.namespace_dedupe_key(&mut request);
+    let dedupe_key = crate::intake::admit_held_work_item(&client, &mut request)?;
     if let Some(existing) = service
         .repository
         .find_work_item_by_dedupe_key(&dedupe_key)
         .await?
     {
-        return crate::intake::existing_intake_item(&client, existing).map(Json);
+        return crate::intake::existing_held_item(&client, existing).map(Json);
     }
     let item = WorkItem::from_new(request);
     if let Err(error) = service.repository.upsert_work_item(&item).await {
@@ -450,15 +461,15 @@ async fn create_work_item(
             .find_work_item_by_dedupe_key(&dedupe_key)
             .await?
         {
-            return crate::intake::existing_intake_item(&client, existing).map(Json);
+            return crate::intake::existing_held_item(&client, existing).map(Json);
         }
         return Err(error.into());
     }
     tracing::info!(
-        client_id = %client.client_id,
+        source = %client.source,
         dedupe_key = %dedupe_key,
         work_item_id = %item.id,
-        "intake work item filed"
+        "held work item filed"
     );
     Ok(Json(item))
 }
@@ -470,7 +481,7 @@ async fn list_research_projects(
     // Project briefs, resource bounds, budgets, review notes and sandbox
     // metadata are operationally sensitive even when general dashboard reads
     // are configured as public.
-    service.require_configured_admin(&headers)?;
+    service.require_configured_admin(&headers).await?;
     let projects = service.repository.list_research_projects().await?;
     let projects = futures::future::try_join_all(
         projects
@@ -486,7 +497,7 @@ async fn get_research_project(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<ResearchProject>> {
-    service.require_configured_admin(&headers)?;
+    service.require_configured_admin(&headers).await?;
     let project = service
         .repository
         .get_research_project(id)
@@ -574,7 +585,7 @@ async fn create_research_project(
     headers: HeaderMap,
     Json(mut request): Json<NewResearchProject>,
 ) -> ApiResult<Json<ResearchProject>> {
-    service.require_configured_admin(&headers)?;
+    service.require_configured_admin(&headers).await?;
     validate_project_text(&request.title, "title", 160)?;
     validate_project_text(&request.summary, "summary", 4_000)?;
     validate_project_text(&request.intent, "intent", 20_000)?;
@@ -620,7 +631,7 @@ async fn update_research_project(
     Path(id): Path<Uuid>,
     Json(patch): Json<ResearchProjectPatch>,
 ) -> ApiResult<Json<ResearchProject>> {
-    service.require_configured_admin(&headers)?;
+    service.require_configured_admin(&headers).await?;
     let mut project = service
         .repository
         .get_research_project(id)
@@ -794,7 +805,7 @@ async fn queue_research_project(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.require_configured_admin(&headers)?;
+    service.require_configured_admin(&headers).await?;
     let mut project = service
         .repository
         .get_research_project(id)
@@ -1179,7 +1190,7 @@ async fn update_work_item(
     Path(id): Path<Uuid>,
     Json(patch): Json<WorkItemPatch>,
 ) -> ApiResult<Json<WorkItem>> {
-    service.authorize_admin(&headers)?;
+    service.authorize_admin(&headers).await?;
     let item = service
         .repository
         .patch_work_item(id, patch)
@@ -1193,7 +1204,7 @@ async fn list_executions(
     headers: HeaderMap,
     Query(query): Query<LimitQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     let executions = service.executions(query.limit.unwrap_or(50)).await?;
     Ok(Json(serde_json::json!({"executions": executions})))
 }
@@ -1203,7 +1214,7 @@ async fn list_events(
     headers: HeaderMap,
     Query(query): Query<LimitQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     let events = service.events(query.limit.unwrap_or(100)).await?;
     Ok(Json(serde_json::json!({"events": events})))
 }
@@ -1213,7 +1224,9 @@ async fn stream_executions(
     headers: HeaderMap,
     Query(query): Query<EventStreamQuery>,
 ) -> ApiResult<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>> {
-    service.authorize_read_with_token(&headers, query.token.as_deref())?;
+    service
+        .authorize_read_with_token(&headers, query.token.as_deref())
+        .await?;
     let receiver = service.subscribe_events();
     let shutdown = service.subscribe_shutdown();
     let stream = stream::unfold(
@@ -1261,7 +1274,7 @@ async fn list_work_item_executions(
     Path(id): Path<Uuid>,
     Query(query): Query<LimitQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     service
         .work_item(id)
         .await?
@@ -1278,7 +1291,7 @@ async fn list_work_item_links(
     Path(id): Path<Uuid>,
     Query(query): Query<LimitQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     service
         .work_item(id)
         .await?
@@ -1295,7 +1308,8 @@ async fn create_work_item_link(
     Path(id): Path<Uuid>,
     Json(request): Json<NewTraceabilityLink>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_admin(&headers)?;
+    // Linking evidence to a work item is a conductor:use action.
+    service.authorize(&headers, AccessLevel::Use).await?;
     if request.system.trim().is_empty() {
         return Err(ApiError::bad_request("system must not be empty"));
     }
@@ -1325,7 +1339,7 @@ async fn link_work_item_jira(
     Path(id): Path<Uuid>,
     Json(request): Json<JiraIssueLinkRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_admin(&headers)?;
+    service.authorize_admin(&headers).await?;
     if !request.fields.is_null() && !request.fields.is_object() {
         return Err(ApiError::bad_request("fields must be a JSON object"));
     }
@@ -1342,7 +1356,7 @@ async fn link_work_item_confluence(
     Path(id): Path<Uuid>,
     Json(request): Json<ConfluencePageLinkRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_admin(&headers)?;
+    service.authorize_admin(&headers).await?;
     let result = service
         .link_work_item_confluence(id, request)
         .await
@@ -1356,7 +1370,7 @@ async fn sync_work_item_links(
     Path(id): Path<Uuid>,
     Json(request): Json<TraceabilitySyncRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_admin(&headers)?;
+    service.authorize_admin(&headers).await?;
     let result = service
         .sync_work_item_links(id, request)
         .await
@@ -1369,7 +1383,7 @@ async fn sync_all_links(
     headers: HeaderMap,
     Json(request): Json<TraceabilitySyncRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_admin(&headers)?;
+    service.authorize_admin(&headers).await?;
     let result = service
         .sync_all_links(request)
         .await
@@ -1382,7 +1396,7 @@ async fn get_work_item_traceability(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     let traceability = service
         .work_item_traceability(id)
         .await?
@@ -1394,7 +1408,7 @@ async fn trigger_execution_cycle(
     State(service): State<ConductorService>,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_admin(&headers)?;
+    service.authorize_admin(&headers).await?;
     let executions = service.run_execution_cycle().await?;
     Ok(Json(serde_json::json!({"executions": executions})))
 }
@@ -1405,7 +1419,7 @@ async fn execute_work_item(
     Path(id): Path<Uuid>,
     Json(request): Json<ExecuteWorkItemRequest>,
 ) -> ApiResult<Json<WorkExecution>> {
-    service.authorize_admin(&headers)?;
+    service.authorize_admin(&headers).await?;
     let force_schedule = request.force_schedule.unwrap_or(false);
     let execution = service
         .start_work_item_execution(id, force_schedule)
@@ -1428,7 +1442,7 @@ async fn list_cycles(
     headers: HeaderMap,
     Query(query): Query<LimitQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     let cycles = service
         .repository
         .list_improvement_cycles(query.limit.unwrap_or(20))
@@ -1441,7 +1455,7 @@ async fn list_discovery_runs(
     headers: HeaderMap,
     Query(query): Query<LimitQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers)?;
+    service.authorize_read(&headers).await?;
     let runs = service
         .repository
         .list_discovery_runs(query.limit.unwrap_or(20))
@@ -1453,7 +1467,7 @@ async fn trigger_discovery(
     State(service): State<ConductorService>,
     headers: HeaderMap,
 ) -> ApiResult<Json<crate::models::DiscoveryRun>> {
-    service.authorize_admin(&headers)?;
+    service.authorize_admin(&headers).await?;
     Ok(Json(service.run_discovery_cycle().await?))
 }
 
@@ -1461,7 +1475,7 @@ async fn trigger_planning(
     State(service): State<ConductorService>,
     headers: HeaderMap,
 ) -> ApiResult<Json<crate::models::ImprovementCycle>> {
-    service.authorize_admin(&headers)?;
+    service.authorize_admin(&headers).await?;
     Ok(Json(service.run_planning_cycle().await?))
 }
 
@@ -4416,7 +4430,593 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+        // Without a credential source the API fails closed...
+        let (status, _) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            None,
+            Some(approved.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        // ...unless the insecure development flag is set; intake tokens are
+        // still held to their rules there.
+        let mut config = intake_config(None);
+        config.security.insecure_allow_unauthenticated = true;
+        let app = build_router(ConductorService::new(
+            config,
+            Arc::new(MemoryRepository::new()),
+            build_http_client(2).expect("client"),
+        ));
+        let (status, _) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some(INTAKE_TOKEN),
+            Some(approved.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
         let (status, _) = send_json(&app, "POST", "/api/v1/work-items", None, Some(approved)).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    // ---- Customers service_access (conductor:observe / use / control) ----
+
+    /// A stand-in for Customers `/api/session` that counts requests.
+    async fn mock_customers() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let app = Router::new().route(
+            "/api/session",
+            get(move |headers: HeaderMap| {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let token = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.strip_prefix("Bearer "))
+                        .unwrap_or_default()
+                        .to_string();
+                    let session = |user: &str, identity_type: &str, access: serde_json::Value| {
+                        json!({
+                            "authenticated": true,
+                            "user": user,
+                            "identity_type": identity_type,
+                            "service_access": access,
+                        })
+                    };
+                    let (status, body) = match token.as_str() {
+                        "tok-observe" => (
+                            StatusCode::OK,
+                            session(
+                                "viewer",
+                                "user",
+                                json!({"conductor": {"access_level": "observe"}}),
+                            ),
+                        ),
+                        "tok-use" => (
+                            StatusCode::OK,
+                            session(
+                                "svc-conductor-agent",
+                                "service_account",
+                                json!({"conductor": {"access_level": "use"}}),
+                            ),
+                        ),
+                        "tok-use-2" => (
+                            StatusCode::OK,
+                            session(
+                                "svc-other-agent",
+                                "service_account",
+                                json!({"conductor": {"access_level": "use"}}),
+                            ),
+                        ),
+                        "tok-control" => (
+                            StatusCode::OK,
+                            session(
+                                "owner",
+                                "user",
+                                json!({"conductor": {"access_level": "control"}}),
+                            ),
+                        ),
+                        "tok-none" => (
+                            StatusCode::OK,
+                            session(
+                                "someone",
+                                "user",
+                                json!({"refiner": {"access_level": "control"}}),
+                            ),
+                        ),
+                        "tok-error" => (StatusCode::INTERNAL_SERVER_ERROR, json!({})),
+                        _ => (
+                            StatusCode::OK,
+                            json!({"authenticated": false, "user": null}),
+                        ),
+                    };
+                    (status, Json(body))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("mock customers");
+        });
+        (format!("{base}/api/session"), calls)
+    }
+
+    async fn customers_app(
+        admin_token: Option<&str>,
+    ) -> (
+        Router,
+        Arc<MemoryRepository>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (session_url, calls) = mock_customers().await;
+        let mut config = intake_config(admin_token);
+        config.security.customers_session_url = Some(session_url);
+        config.normalize().expect("customers config");
+        let repository = Arc::new(MemoryRepository::new());
+        let service = ConductorService::new(
+            config,
+            repository.clone(),
+            build_http_client(2).expect("client"),
+        );
+        (build_router(service), repository, calls)
+    }
+
+    fn held_body(key: &str) -> serde_json::Value {
+        json!({
+            "title": "Fix a typo in the Conductor operations guide",
+            "summary": "Docs-only change filed by an estate agent.",
+            "dedupe_key": key,
+            "tags": ["docs"],
+            "plan": {"kind": "docs"},
+        })
+    }
+
+    async fn stored_item(app: &Router, id: &str) -> serde_json::Value {
+        let (status, item) = send_json(
+            app,
+            "GET",
+            &format!("/api/v1/work-items/{id}"),
+            Some("secret"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        item
+    }
+
+    #[tokio::test]
+    async fn customers_levels_gate_reads_filing_and_control() {
+        let (app, _repository, _calls) = customers_app(Some("secret")).await;
+
+        // An item to act on, filed by the admin token.
+        let (status, admin_item) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some("secret"),
+            Some(held_body("admin:1")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let admin_id = admin_item["id"].as_str().expect("id").to_string();
+
+        for token in ["tok-observe", "tok-use", "tok-control"] {
+            let (status, _) = send_json(&app, "GET", "/api/v1/summary", Some(token), None).await;
+            assert_eq!(status, StatusCode::OK, "{token} reads");
+            let (status, _) = send_json(
+                &app,
+                "GET",
+                &format!("/api/v1/work-items/{admin_id}"),
+                Some(token),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{token} reads an item");
+        }
+
+        // observe cannot file or change anything.
+        let (status, body) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some("tok-observe"),
+            Some(held_body("x")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("conductor:use")),
+            "{body}"
+        );
+
+        // use and observe are refused every control route.
+        for token in ["tok-observe", "tok-use"] {
+            for (method, uri, body) in [
+                (
+                    "PATCH",
+                    format!("/api/v1/work-items/{admin_id}"),
+                    Some(json!({"execution_approved": true})),
+                ),
+                (
+                    "POST",
+                    format!("/api/v1/work-items/{admin_id}/execute"),
+                    Some(json!({})),
+                ),
+                ("POST", "/api/v1/execution/run".to_string(), None),
+                ("POST", "/api/v1/discovery/run".to_string(), None),
+                ("POST", "/api/v1/planning/run".to_string(), None),
+                (
+                    "POST",
+                    "/api/v1/maintenance-windows/p-1/decision".to_string(),
+                    Some(json!({"decision": "approve"})),
+                ),
+                ("GET", "/api/v1/research-projects".to_string(), None),
+            ] {
+                let (status, body) = send_json(&app, method, &uri, Some(token), body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{token} {method} {uri}");
+                assert!(
+                    body["error"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("conductor:control")),
+                    "{body}"
+                );
+            }
+        }
+
+        // use may link evidence to a work item.
+        let (status, _) = send_json(
+            &app,
+            "POST",
+            &format!("/api/v1/work-items/{admin_id}/links"),
+            Some("tok-use"),
+            Some(json!({
+                "system": "refiner",
+                "reference_type": "job",
+                "reference_key": "job-42",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send_json(
+            &app,
+            "POST",
+            &format!("/api/v1/work-items/{admin_id}/links"),
+            Some("tok-observe"),
+            Some(json!({
+                "system": "refiner",
+                "reference_type": "job",
+                "reference_key": "job-43",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // control holds the whole API, like the admin token.
+        let (status, patched) = send_json(
+            &app,
+            "PATCH",
+            &format!("/api/v1/work-items/{admin_id}"),
+            Some("tok-control"),
+            Some(json!({"note": "reviewed by the owner"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        let mut approved = held_body("owner:1");
+        approved["execution_approved"] = json!(true);
+        approved["status"] = json!("scheduled");
+        let (status, created) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some("tok-control"),
+            Some(approved),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(created["execution_approved"], json!(true));
+        assert_eq!(created["dedupe_key"], json!("owner:1"));
+
+        // Signed in without a conductor claim: 403.  Unknown token: 401.
+        let (status, _) = send_json(&app, "GET", "/api/v1/summary", Some("tok-none"), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send_json(&app, "GET", "/api/v1/summary", Some("tok-nope"), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = send_json(&app, "GET", "/api/v1/summary", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn use_callers_file_only_held_items_in_their_own_namespace() {
+        let (app, _repository, _calls) = customers_app(Some("secret")).await;
+
+        let (status, item) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some("tok-use"),
+            Some(held_body("docs-typo-1")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{item}");
+        assert_eq!(item["source"], json!("customers:svc-conductor-agent"));
+        assert_eq!(
+            item["dedupe_key"],
+            json!("customers:svc-conductor-agent:docs-typo-1")
+        );
+        assert_eq!(item["status"], json!("on_hold"));
+        assert_eq!(item["execution_approved"], json!(false));
+        assert_eq!(item["verification_required"], json!(true));
+
+        // A retry returns the stored item unchanged, even after approval.
+        let id = item["id"].as_str().expect("id").to_string();
+        let (status, _) = send_json(
+            &app,
+            "PATCH",
+            &format!("/api/v1/work-items/{id}"),
+            Some("secret"),
+            Some(json!({"execution_approved": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, again) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some("tok-use"),
+            Some(held_body("docs-typo-1")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(again["id"], json!(id));
+        assert_eq!(
+            stored_item(&app, &id).await["execution_approved"],
+            json!(true)
+        );
+
+        // Another caller's identical key lands in its own namespace.
+        let (status, other) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some("tok-use-2"),
+            Some(held_body("docs-typo-1")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(other["id"], json!(id));
+        assert_eq!(
+            other["dedupe_key"],
+            json!("customers:svc-other-agent:docs-typo-1")
+        );
+
+        // An intake prefix is namespaced too: a use caller cannot squat on
+        // the AMES discovery keys.
+        let (status, squat) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some("tok-use"),
+            Some(held_body("ames-hil:c-0001")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            squat["dedupe_key"],
+            json!("customers:svc-conductor-agent:ames-hil:c-0001")
+        );
+        let (status, intake) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some(INTAKE_TOKEN),
+            Some(ames_hil_body("c-0001")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(intake["source"], json!("intake:ames-discovery"));
+
+        // Anything that could run without a human is refused.
+        for (field, value) in [
+            ("execution_approved", json!(true)),
+            ("admin_override", json!(true)),
+            ("status", json!("scheduled")),
+            ("status", json!("in_operation")),
+            ("verification_required", json!(false)),
+            ("validated_stages", json!(["development"])),
+            ("dedupe_key", json!(null)),
+        ] {
+            let mut body = held_body("refused");
+            body[field] = value.clone();
+            let (status, response) = send_json(
+                &app,
+                "POST",
+                "/api/v1/work-items",
+                Some("tok-use"),
+                Some(body),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{field}={value}: {response}");
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_and_intake_tokens_never_reach_customers_and_answers_are_cached() {
+        use std::sync::atomic::Ordering;
+        let (app, _repository, calls) = customers_app(Some("secret")).await;
+
+        let (status, _) = send_json(&app, "GET", "/api/v1/summary", Some("secret"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send_json(&app, "GET", "/api/v1/summary", Some(INTAKE_TOKEN), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some(INTAKE_TOKEN),
+            Some(ames_hil_body("c-0700")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        for _ in 0..3 {
+            let (status, _) =
+                send_json(&app, "GET", "/api/v1/summary", Some("tok-observe"), None).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn customers_outage_fails_closed_but_the_admin_token_still_works() {
+        let (app, _repository, _calls) = customers_app(Some("secret")).await;
+        let (status, _) = send_json(&app, "GET", "/api/v1/summary", Some("tok-error"), None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        // Customers configured but unreachable.
+        let mut config = intake_config(Some("secret"));
+        config.security.customers_session_url = Some("http://127.0.0.1:9/api/session".to_string());
+        config.security.customers_timeout_seconds = 1;
+        let app = build_router(ConductorService::new(
+            config,
+            Arc::new(MemoryRepository::new()),
+            build_http_client(2).expect("client"),
+        ));
+        let (status, _) =
+            send_json(&app, "GET", "/api/v1/summary", Some("tok-observe"), None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, _) = send_json(&app, "GET", "/api/v1/summary", Some("secret"), None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn customers_only_deployments_need_no_admin_token() {
+        let (app, _repository, _calls) = customers_app(None).await;
+        let (status, _) =
+            send_json(&app, "GET", "/api/v1/summary", Some("tok-observe"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send_json(&app, "GET", "/api/v1/summary", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Private research projects open to conductor:control.
+        let (status, _) = send_json(
+            &app,
+            "GET",
+            "/api/v1/research-projects",
+            Some("tok-control"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // The SSE stream accepts a Customers token in the query string.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/executions/stream?token=tok-observe")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn without_a_credential_source_the_api_fails_closed() {
+        let mut config = ConductorConfig::default();
+        config.normalize().expect("config");
+        let app = build_router(ConductorService::new(
+            config.clone(),
+            Arc::new(MemoryRepository::new()),
+            build_http_client(2).expect("client"),
+        ));
+        for (method, uri) in [
+            ("GET", "/api/v1/summary"),
+            ("GET", "/api/v1/work-items"),
+            ("POST", "/api/v1/discovery/run"),
+            ("POST", "/api/v1/execution/run"),
+            ("GET", "/api/v1/research-projects"),
+        ] {
+            let (status, _) = send_json(&app, method, uri, Some("anything"), None).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {uri}");
+        }
+        // Unauthenticated routes stay up.
+        let (status, _) = send_json(&app, "GET", "/healthz", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // The development flag opens the API, but never private research.
+        config.security.insecure_allow_unauthenticated = true;
+        let app = build_router(ConductorService::new(
+            config,
+            Arc::new(MemoryRepository::new()),
+            build_http_client(2).expect("client"),
+        ));
+        let (status, _) = send_json(&app, "GET", "/api/v1/summary", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send_json(&app, "GET", "/api/v1/research-projects", None, None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn held_filer_items_are_never_auto_approved_when_the_admin_gate_is_off() {
+        let (session_url, _calls) = mock_customers().await;
+        let mut config = intake_config(Some("secret"));
+        config.security.customers_session_url = Some(session_url);
+        // Production today: the administrator gate is off, so the scheduler
+        // approves every planned item that policy does not block.
+        config.policy.require_admin_approval = false;
+        config.normalize().expect("config");
+        let repository = Arc::new(MemoryRepository::new());
+        let service = ConductorService::new(
+            config,
+            repository.clone(),
+            build_http_client(2).expect("client"),
+        );
+        let app = build_router(service.clone());
+
+        let mut admin_body = held_body("admin:planned");
+        admin_body["status"] = json!("planned");
+        let (status, admin_item) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some("secret"),
+            Some(admin_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let mut agent_body = held_body("agent:planned");
+        agent_body["status"] = json!("planned");
+        let (status, agent_item) = send_json(
+            &app,
+            "POST",
+            "/api/v1/work-items",
+            Some("tok-use"),
+            Some(agent_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        service.run_ai_approval_cycle().await.expect("cycle");
+
+        let admin_after = stored_item(&app, admin_item["id"].as_str().expect("id")).await;
+        let agent_after = stored_item(&app, agent_item["id"].as_str().expect("id")).await;
+        assert_eq!(
+            admin_after["execution_approved"],
+            json!(true),
+            "control case: the gate-off path approves an ordinary item"
+        );
+        assert_eq!(agent_after["execution_approved"], json!(false));
+        assert_eq!(agent_after["status"], json!("planned"));
     }
 }

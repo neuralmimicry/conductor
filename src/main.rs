@@ -39,6 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Conductor starting"
     );
     let config = ConductorConfig::load(&cli.config)?;
+    log_api_auth_mode(&config);
     tokio::fs::create_dir_all(&config.storage.root_dir).await?;
 
     let repository = Arc::new(PostgresRepository::connect(&config.database).await?)
@@ -61,6 +62,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .await?;
     Ok(())
+}
+
+/// States how the API authenticates callers, loudly when it fails closed or
+/// runs open.
+fn log_api_auth_mode(config: &ConductorConfig) {
+    let security = &config.security;
+    let admin_token = security.admin_token.is_some();
+    let customers = security.customers_session_url.is_some();
+    if admin_token || customers {
+        tracing::info!(
+            admin_token,
+            customers_service_access = customers,
+            customers_service_key = %security.customers_service_key,
+            intake_tokens = security.intake_tokens.len(),
+            open_reads = security.allow_dashboard_without_token,
+            "Conductor API authentication configured"
+        );
+    } else if security.insecure_allow_unauthenticated {
+        tracing::warn!(
+            "INSECURE: security.insecure_allow_unauthenticated is set and no credential source is configured; the Conductor API is open to anyone who can reach it (local development only)"
+        );
+    } else {
+        tracing::error!(
+            "Conductor API authentication is not configured (no security.admin_token and no security.customers_session_url); authenticated routes fail closed with 503"
+        );
+    }
 }
 
 #[cfg(unix)]

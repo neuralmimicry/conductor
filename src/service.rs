@@ -20,6 +20,7 @@ use crate::{
         metadata_retry_due, metadata_schedule_now, metadata_verdict, request_ai_approval,
         work_item_approval_fingerprint,
     },
+    auth::{AccessLevel, Caller},
     config::ConductorConfig,
     discovery::discover_and_probe,
     error::ApiError,
@@ -71,6 +72,8 @@ pub struct ConductorService {
     pub http: Client,
     pub events: broadcast::Sender<ConductorEvent>,
     shutdown: watch::Sender<bool>,
+    /// Customers `service_access` checks, when `customers_session_url` is set.
+    customers_auth: Option<Arc<crate::auth::CustomersSessionValidator>>,
 }
 
 const EXTERNAL_SYNC_CONCURRENCY: usize = 8;
@@ -93,12 +96,15 @@ impl ConductorService {
     ) -> Self {
         let (events, _) = broadcast::channel(256);
         let (shutdown, _) = watch::channel(false);
+        let customers_auth =
+            crate::auth::CustomersSessionValidator::from_config(&config.security).map(Arc::new);
         Self {
             config: Arc::new(config),
             repository,
             http,
             events,
             shutdown,
+            customers_auth,
         }
     }
 
@@ -128,23 +134,107 @@ impl ConductorService {
         })
     }
 
-    pub fn authorize_read(&self, headers: &HeaderMap) -> Result<(), ApiError> {
-        self.authorize_read_with_token(headers, None)
+    /// True when the API has a credential source: the admin token or a
+    /// Customers session URL.  Without one, authenticated routes fail closed
+    /// unless `security.insecure_allow_unauthenticated` is set.
+    pub fn auth_configured(&self) -> bool {
+        self.admin_token().is_some() || self.customers_auth.is_some()
     }
 
-    pub fn authorize_read_with_token(
+    fn admin_token(&self) -> Option<&str> {
+        self.config
+            .security
+            .admin_token
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+    }
+
+    /// `conductor:observe`.
+    pub async fn authorize_read(&self, headers: &HeaderMap) -> Result<Caller, ApiError> {
+        self.authorize(headers, AccessLevel::Observe).await
+    }
+
+    /// `conductor:observe`, also accepting the token from a query string
+    /// (the browser `EventSource` cannot set headers).
+    pub async fn authorize_read_with_token(
         &self,
         headers: &HeaderMap,
         token_override: Option<&str>,
-    ) -> Result<(), ApiError> {
-        if self.config.security.allow_dashboard_without_token {
-            return Ok(());
-        }
-        self.authorize_admin_with_token(headers, token_override)
+    ) -> Result<Caller, ApiError> {
+        self.authorize_with_token(headers, token_override, AccessLevel::Observe)
+            .await
     }
 
-    pub fn authorize_admin(&self, headers: &HeaderMap) -> Result<(), ApiError> {
-        self.authorize_admin_with_token(headers, None)
+    /// `conductor:control`.
+    pub async fn authorize_admin(&self, headers: &HeaderMap) -> Result<Caller, ApiError> {
+        self.authorize(headers, AccessLevel::Control).await
+    }
+
+    pub async fn authorize(
+        &self,
+        headers: &HeaderMap,
+        required: AccessLevel,
+    ) -> Result<Caller, ApiError> {
+        self.authorize_with_token(headers, None, required).await
+    }
+
+    /// Authenticates the caller and checks it holds `required`; see
+    /// `crate::auth` for the order of the checks.
+    pub async fn authorize_with_token(
+        &self,
+        headers: &HeaderMap,
+        token_override: Option<&str>,
+        required: AccessLevel,
+    ) -> Result<Caller, ApiError> {
+        if required == AccessLevel::Observe && self.config.security.allow_dashboard_without_token {
+            return Ok(Caller::OpenRead);
+        }
+        if !self.auth_configured() {
+            if self.config.security.insecure_allow_unauthenticated {
+                return Ok(Caller::InsecureDev);
+            }
+            return Err(crate::auth::not_configured());
+        }
+        let supplied = crate::auth::bearer_token(headers).or_else(|| {
+            token_override
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        });
+        let Some(token) = supplied else {
+            return Err(ApiError::unauthorized());
+        };
+        if let Some(expected) = self.admin_token()
+            && crate::auth::constant_time_eq(expected.trim(), token)
+        {
+            return Ok(Caller::Admin);
+        }
+        // Intake tokens are accepted only by POST /api/v1/work-items, and
+        // are never sent to Customers.
+        if crate::intake::match_intake_token(&self.config.security.intake_tokens, Some(token))
+            .is_some()
+        {
+            return Err(ApiError::unauthorized());
+        }
+        let Some(customers) = self.customers_auth.as_deref() else {
+            return Err(ApiError::unauthorized());
+        };
+        match customers.resolve(&self.http, token).await {
+            Ok(Some(principal)) => match principal.level {
+                Some(level) if level >= required => Ok(Caller::Customers(principal)),
+                _ => Err(crate::auth::insufficient_scope(
+                    customers.service_key(),
+                    required,
+                )),
+            },
+            Ok(None) => Err(ApiError::unauthorized()),
+            Err(crate::auth::SessionError::Unavailable) => {
+                tracing::warn!("Customers session check unavailable; refusing the request");
+                Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the Customers session check is unavailable",
+                ))
+            }
+        }
     }
 
     /// The intake client whose bearer token was supplied, if any.  Only
@@ -158,49 +248,17 @@ impl ConductorService {
         )
     }
 
-    /// Require a configured secret for private research records and controls.
-    /// General local-development routes may retain the existing no-token
-    /// behaviour, but private project data must fail closed when unconfigured.
-    pub fn require_configured_admin(&self, headers: &HeaderMap) -> Result<(), ApiError> {
-        if self
-            .config
-            .security
-            .admin_token
-            .as_deref()
-            .is_none_or(|token| token.trim().is_empty())
-        {
+    /// `conductor:control` for private research records and controls that
+    /// must fail closed when no credential source is configured, even in
+    /// the insecure development mode.
+    pub async fn require_configured_admin(&self, headers: &HeaderMap) -> Result<Caller, ApiError> {
+        if !self.auth_configured() {
             return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "a Conductor admin token must be configured before accessing private research projects",
+                "a Conductor admin token or Customers session URL must be configured before accessing private research projects",
             ));
         }
-        self.authorize_admin(headers)
-    }
-
-    pub fn authorize_admin_with_token(
-        &self,
-        headers: &HeaderMap,
-        token_override: Option<&str>,
-    ) -> Result<(), ApiError> {
-        let Some(expected) = self
-            .config
-            .security
-            .admin_token
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        else {
-            return Ok(());
-        };
-        let supplied = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .map(str::trim);
-        let supplied = supplied.or_else(|| token_override.map(str::trim));
-        match supplied {
-            Some(token) if token == expected => Ok(()),
-            _ => Err(ApiError::unauthorized()),
-        }
+        self.authorize_admin(headers).await
     }
 
     pub async fn run_discovery_cycle(&self) -> Result<DiscoveryRun> {
@@ -4449,6 +4507,9 @@ impl ConductorService {
             for original in work_items.iter().filter(|item| {
                 !item.execution_approved
                     && matches!(item.status, WorkStatus::Planned | WorkStatus::OnHold)
+                    // Items filed by an intake token or a conductor:use
+                    // caller wait for a conductor:control decision.
+                    && !crate::intake::is_held_filer_source(&item.source)
             }) {
                 let target_service = original.target_service.as_deref().and_then(|target| {
                     services
@@ -8207,6 +8268,9 @@ fn tracey_sync_is_enabled(config: &ConductorConfig) -> bool {
 
 fn work_item_requires_ai_review(item: &WorkItem) -> bool {
     !item.execution_approved
+        // Items filed by an intake token or a conductor:use caller are never
+        // approved by the AI loop: a conductor:control caller decides.
+        && !crate::intake::is_held_filer_source(&item.source)
         && matches!(
             item.status,
             WorkStatus::Planned | WorkStatus::Scheduled | WorkStatus::OnHold

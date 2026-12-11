@@ -162,7 +162,9 @@ Treated as the programme-management and documentation surface. Conductor can now
 ## Security Model
 
 - Read APIs are private by default and only become public if `allow_dashboard_without_token` is explicitly enabled.
-- Mutating APIs and manual loop triggers require the admin bearer token when configured.
+- Callers are the admin token (constant-time compare, `conductor:control`) or Customers identities whose `service_access.conductor` level (`observe` < `use` < `control`) is checked at `security.customers_session_url`. `conductor:use` may only file held work items and add traceability links; mutating APIs and manual loop triggers need `conductor:control`.
+- With no credential source configured the API fails closed (503) unless `security.insecure_allow_unauthenticated` is set for local development.
+- Work items filed by intake tokens or `conductor:use` callers are never approved by the automatic-execution path or the AI approval loop.
 - Least-privilege intake tokens (`security.intake_tokens`) may only file held, unapproved work items under their own `dedupe_key` prefix through `POST /api/v1/work-items`; every other route rejects them (see `docs/OPERATIONS.md`).
 - Release gates are stage-aware: UAT and production require explicit approval when policy is enabled, and production requires a controlled rollout strategy.
 - Upstream bearer tokens are per-integration and remain out of source control.

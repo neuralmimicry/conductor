@@ -24,7 +24,10 @@ impl ApiError {
     }
 
     pub fn unauthorized() -> Self {
-        Self::new(StatusCode::UNAUTHORIZED, "admin token required")
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "a valid bearer token is required (the admin token or a Customers token with conductor access)",
+        )
     }
 
     pub fn forbidden(message: impl Into<String>) -> Self {
@@ -41,6 +44,14 @@ impl ApiError {
 
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+    }
+
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
     }
 }
 
