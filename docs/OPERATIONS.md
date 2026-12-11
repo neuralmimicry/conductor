@@ -15,7 +15,8 @@ The default config file is `config/conductor.yaml`.
 Important environment variables:
 
 - `CONDUCTOR_DATABASE_URL`
-- `CONDUCTOR_ADMIN_TOKEN`
+- `CONDUCTOR_ADMIN_TOKEN` (holds `conductor:control`)
+- `CONDUCTOR_CUSTOMERS_SESSION_URL`: the Customers `/api/session` URL (for example `http://customers.customers.svc.cluster.local:5010/api/session`); turns on Customers `service_access` auth, see below
 - `CONDUCTOR_INTAKE_TOKEN_<CLIENT>` (for example `CONDUCTOR_INTAKE_TOKEN_AMES_DISCOVERY`): a least-privilege work-item intake token, see below
 - `CONDUCTOR_INSTANCE_ID`
 - `GITHUB_TOKEN` if GitHub organisation inventory enrichment should include authenticated access
@@ -39,6 +40,28 @@ Important environment variables:
 - `ATLASSIAN_CONFLUENCE_PARENT_PAGE_ID`
 
 Empty environment variables are normalized away, so leaving a variable unset does not create a broken empty-string URL.
+
+### API authentication
+
+Every `/api/v1/*` route except the public research list needs a caller. Conductor checks, in order:
+
+1. `security.allow_dashboard_without_token: true` admits unauthenticated reads. Keep it off outside development.
+2. With no credential source (no `admin_token` and no `customers_session_url`) Conductor **fails closed**: every authenticated route answers 503 and the log says so at startup. `security.insecure_allow_unauthenticated: true` opens the API instead; it is for local development only and is logged as `INSECURE`. Private research projects stay closed even then.
+3. The admin token (`CONDUCTOR_ADMIN_TOKEN`), compared in constant time, holds `conductor:control`.
+4. An intake token gets 401 here (it is accepted only by `POST /api/v1/work-items`, see below).
+5. Any other bearer is checked at `security.customers_session_url` (Customers `/api/session`, the contract the other services use). The identity's `service_access.conductor.access_level` decides (`security.customers_service_key` changes the key):
+
+| Level | May |
+|---|---|
+| `conductor:observe` | every read: summary, findings, services, topology, work items, executions and the execution stream (`?token=` works for `EventSource`), events, cycles |
+| `conductor:use` | observe, plus file **held** work items (`POST /api/v1/work-items`) and add traceability links (`POST /api/v1/work-items/{id}/links`) |
+| `conductor:control` | everything the admin token may do: change, approve and execute work items, trigger discovery, planning, execution and link sync, Jira and Confluence linking, maintenance-window decisions, private research projects |
+
+A signed-in identity without the claim, or with too low a level, gets 403 `insufficient_scope: this route needs conductor:<level>`; a token Customers does not recognise gets 401. If Customers is unreachable or answers 5xx the request gets 503 (fail closed); the admin token keeps working. Answers are cached by token digest for `customers_cache_ttl_seconds` (default 30 s, at most 300 s; refusals for at most 2 s), so a revoked grant takes up to that long to apply. The admin token and intake tokens are matched first and are never sent to Customers.
+
+A `conductor:use` caller is held to the intake rules below, without a prefix or tag requirement: the item is recorded with `source: customers:<user>`, its `dedupe_key` is required and is placed in the caller's namespace `customers:<user>:` (a key sent as `docs-typo-1` is stored as `customers:<user>:docs-typo-1`), and it may not be approved, scheduled or exempted from verification. Retries are idempotent in the same way.
+
+Items filed by an intake token or a `conductor:use` caller are **never approved automatically**: neither the automatic-execution path (`policy.require_admin_approval: false`) nor the AI approval loop picks them up. A `conductor:control` caller (or the admin token) approves them with `PATCH /api/v1/work-items/{id}`.
 
 ### Work-item intake tokens
 
@@ -66,7 +89,7 @@ An intake token is accepted only by `POST /api/v1/work-items`, and only when:
 - `verification_required` is not false and `validated_stages` is empty;
 - `tags` include every `required_tags` entry (case-insensitive, like policy keywords).
 
-Otherwise the request gets 403 and nothing is stored. Conductor records the item with `source: intake:<client_id>`, whatever the request says. A repeat with the same `dedupe_key` returns the stored item unchanged with 200, even if an operator has since approved or edited it, so client retries are safe. If the `dedupe_key` belongs to an item from any other source, the request gets 409 and that item is not touched. Every other route, reads included, answers an intake token with 401. When no admin token is configured Conductor stays open as before, but a request that presents an intake token is still held to these rules.
+Otherwise the request gets 403 and nothing is stored. Conductor records the item with `source: intake:<client_id>`, whatever the request says. A repeat with the same `dedupe_key` returns the stored item unchanged with 200, even if an operator has since approved or edited it, so client retries are safe. If the `dedupe_key` belongs to an item from any other source, the request gets 409 and that item is not touched. Every other route, reads included, answers an intake token with 401. Without a credential source Conductor fails closed (see above); with `insecure_allow_unauthenticated` it is open, but a request that presents an intake token is still held to these rules.
 
 Important discovery controls in `config/conductor.yaml`:
 
@@ -192,6 +215,7 @@ Important Refiner and Tracey sync controls in `config/conductor.yaml`:
 
 ```bash
 export CONDUCTOR_DATABASE_URL=postgres://conductor:conductor@127.0.0.1:5432/conductor
+export CONDUCTOR_ADMIN_TOKEN=change-me   # without a credential source the API answers 503
 cargo run -- --config config/conductor.yaml
 ```
 
@@ -208,7 +232,7 @@ docker run --rm -p 8091:8091 \
 ## Admin Workflow
 
 1. Open `/dashboard`.
-2. Load the admin token if one is configured. The dashboard keeps it in `sessionStorage` for that tab only (it is cleared when the tab closes; a token left in `localStorage` by an older dashboard is removed on load), so it has to be entered again in a new tab.
+2. Load the admin token, or a Customers token whose identity holds `conductor:observe` or higher (reads) or `conductor:control` (approvals and triggers). The dashboard keeps it in `sessionStorage` for that tab only (it is cleared when the tab closes; a token left in `localStorage` by an older dashboard is removed on load), so it has to be entered again in a new tab.
    - The dashboard page and scripts are served with a strict Content-Security-Policy (`script-src 'self'`, no inline script, `object-src 'none'`, `frame-ancestors 'none'`). Its scripts are `assets/dashboard-render.js` (escaping renderers, served at `/dashboard/render.js`) and `assets/dashboard.js` (`/dashboard/app.js`); both are compiled into the binary. Render any external or LLM-generated value through the `html` tagged template in `dashboard-render.js`; `scripts/dashboard-render.test.mjs` feeds hostile values through every renderer.
 3. Inspect the topology and queue.
 4. Trigger discovery or planning on demand when upstream state changes.

@@ -250,13 +250,13 @@
     <div class="panel login">
       <div>
         <div class="label">Admin Token</div>
-        <input id="token" placeholder="Paste CONDUCTOR_ADMIN_TOKEN if configured" />
+        <input id="token" placeholder="Paste the admin token or a Customers token with conductor access" />
       </div>
       <div class="actions">
         <button id="save-token">Use Token</button>
         <button class="secondary" id="clear-token">Clear</button>
       </div>
-      <div class="muted">If no token is configured on the server, the dashboard APIs will still respond.</div>
+      <div class="muted">Reads need conductor:observe; approvals and triggers need conductor:control (or the admin token).</div>
     </div>
   </section>
   <section class="cards" id="summary-cards"></section>
