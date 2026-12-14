@@ -63,7 +63,7 @@ Lifecycle placement is explicit:
 
 1. Create a Postgres database and export `CONDUCTOR_DATABASE_URL`.
 2. Export `CONDUCTOR_LOCAL_REPO_ROOT` and `CONDUCTOR_ANSIBLE_ROOT` if your mounted repository estate or Ansible workspace live somewhere other than the default local paths. When running the container image, mount the NeuralMimicry checkout and the SwarmHPC checkout into those paths.
-3. Optionally export `CONDUCTOR_ADMIN_TOKEN`, the upstream base URLs / bearer tokens, shared Postgres connection string, shared-storage mount path, and Atlassian credentials if ticket/page lifecycle operations should be enabled. For NeuralMimicry service integrations, prefer Customers-issued service-account bearer tokens scoped to the target service.
+3. Optionally export `CONDUCTOR_ADMIN_TOKEN`, the upstream base URLs / bearer tokens, shared Postgres connection string, shared-storage mount path, and Atlassian credentials if ticket/page lifecycle operations should be enabled. For NeuralMimicry service integrations, prefer Customers-issued service-account bearer tokens scoped to the target service. A service that only files work items for a human gets a `security.intake_tokens` entry (token from `CONDUCTOR_INTAKE_TOKEN_<CLIENT>`) instead of the admin token; see [Work-item intake tokens](docs/OPERATIONS.md#work-item-intake-tokens).
 4. Start the service:
 
 ```bash

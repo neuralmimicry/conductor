@@ -68,6 +68,47 @@ pub struct ServerConfig {
 pub struct SecurityConfig {
     pub admin_token: Option<String>,
     pub allow_dashboard_without_token: bool,
+    /// Least-privilege bearer tokens for services that may only file work
+    /// items for a human (`POST /api/v1/work-items`), never approve, change
+    /// or execute them, and never read anything.  See `IntakeToken`.
+    pub intake_tokens: Vec<IntakeToken>,
+}
+
+/// A bearer token that may only create unapproved, held work items whose
+/// `dedupe_key` starts with `dedupe_key_prefix` and whose tags include every
+/// `required_tags` entry.  Conductor records such items with the source
+/// `intake:<client_id>`.  Every other route rejects the token.
+///
+/// The token value is never printed (`Debug` redacts it) and never
+/// serialised.  An entry whose token is empty, for example because its
+/// `${ENV}` variable is unset, is disabled.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IntakeToken {
+    pub client_id: String,
+    #[serde(skip_serializing)]
+    pub token: String,
+    pub dedupe_key_prefix: String,
+    pub required_tags: Vec<String>,
+}
+
+impl std::fmt::Debug for IntakeToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IntakeToken")
+            .field("client_id", &self.client_id)
+            .field("token", &"[redacted]")
+            .field("dedupe_key_prefix", &self.dedupe_key_prefix)
+            .field("required_tags", &self.required_tags)
+            .finish()
+    }
+}
+
+impl IntakeToken {
+    /// The `source` Conductor records on work items this client files.
+    pub fn source(&self) -> String {
+        format!("intake:{}", self.client_id)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -527,6 +568,7 @@ impl Default for SecurityConfig {
         Self {
             admin_token: None,
             allow_dashboard_without_token: false,
+            intake_tokens: Vec::new(),
         }
     }
 }
@@ -854,6 +896,7 @@ impl ConductorConfig {
         }
         normalize_optional_string(&mut self.server.public_base_url);
         normalize_optional_string(&mut self.security.admin_token);
+        normalize_intake_tokens(&mut self.security)?;
         if self.discovery.refresh_interval_seconds == 0 {
             self.discovery.refresh_interval_seconds = 180;
         }
@@ -1419,6 +1462,67 @@ fn normalize_shared_storage_integration(config: &mut SharedStorageIntegrationCon
     normalize_optional_path(&mut config.mount_path);
 }
 
+/// Trim every intake token entry, refuse an entry that cannot be scoped
+/// (no client id or no dedupe-key prefix) or that would be ambiguous, and
+/// drop entries whose token is empty.
+fn normalize_intake_tokens(security: &mut SecurityConfig) -> Result<()> {
+    let mut enabled: Vec<IntakeToken> = Vec::new();
+    for mut entry in std::mem::take(&mut security.intake_tokens) {
+        entry.client_id = entry.client_id.trim().to_string();
+        entry.token = entry.token.trim().to_string();
+        entry.dedupe_key_prefix = entry.dedupe_key_prefix.trim().to_string();
+        let mut seen = std::collections::BTreeSet::new();
+        entry.required_tags = entry
+            .required_tags
+            .drain(..)
+            .map(|tag| tag.trim().to_string())
+            .filter(|tag| !tag.is_empty())
+            .filter(|tag| seen.insert(tag.to_ascii_lowercase()))
+            .collect();
+        if entry.client_id.is_empty() {
+            return Err(anyhow!("security.intake_tokens entries need a client_id"));
+        }
+        if !entry
+            .client_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        {
+            return Err(anyhow!(
+                "security.intake_tokens client_id '{}' may contain only ASCII letters, digits, '-', '_' and '.'",
+                entry.client_id
+            ));
+        }
+        if entry.dedupe_key_prefix.is_empty() {
+            return Err(anyhow!(
+                "security.intake_tokens entry '{}' needs a dedupe_key_prefix",
+                entry.client_id
+            ));
+        }
+        if entry.token.is_empty() {
+            tracing::warn!(
+                client_id = %entry.client_id,
+                "intake token disabled: its token is empty"
+            );
+            continue;
+        }
+        if security.admin_token.as_deref() == Some(entry.token.as_str()) {
+            return Err(anyhow!(
+                "security.intake_tokens entry '{}' must not reuse the admin token",
+                entry.client_id
+            ));
+        }
+        if enabled.iter().any(|other| other.token == entry.token) {
+            return Err(anyhow!(
+                "security.intake_tokens entry '{}' reuses another entry's token",
+                entry.client_id
+            ));
+        }
+        enabled.push(entry);
+    }
+    security.intake_tokens = enabled;
+    Ok(())
+}
+
 fn normalize_optional_string(value: &mut Option<String>) {
     *value = value
         .take()
@@ -1630,5 +1734,116 @@ integrations:
         assert_eq!(ames["base_url"].as_str(), Some("${AMES_BASE_URL}"));
         assert_eq!(ames["bearer_token"].as_str(), Some("${AMES_BEARER_TOKEN}"));
         assert_eq!(ames["timeout_seconds"].as_u64(), Some(5));
+    }
+}
+
+#[cfg(test)]
+mod intake_token_config_tests {
+    use super::*;
+
+    fn security_yaml(security: &str) -> Result<ConductorConfig> {
+        let mut config: ConductorConfig = serde_yaml::from_str(&format!("security:\n{security}"))?;
+        config.normalize()?;
+        Ok(config)
+    }
+
+    #[test]
+    fn intake_tokens_default_to_none() {
+        assert!(ConductorConfig::default().security.intake_tokens.is_empty());
+    }
+
+    /// The block swarmhpc renders: values are trimmed, and an entry whose
+    /// variable is unset (an empty token) is dropped rather than matching
+    /// an empty bearer.
+    #[test]
+    fn intake_tokens_parse_trim_and_drop_empty_tokens() {
+        let config = security_yaml(
+            r#"  admin_token: "admin"
+  intake_tokens:
+    - client_id: " ames-discovery "
+      token: " intake-value "
+      dedupe_key_prefix: " ames-hil: "
+      required_tags: [" human-only ", "", "HUMAN-ONLY"]
+    - client_id: other
+      token: ""
+      dedupe_key_prefix: "other:"
+"#,
+        )
+        .expect("valid intake tokens");
+        let tokens = &config.security.intake_tokens;
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].client_id, "ames-discovery");
+        assert_eq!(tokens[0].token, "intake-value");
+        assert_eq!(tokens[0].dedupe_key_prefix, "ames-hil:");
+        assert_eq!(tokens[0].required_tags, vec!["human-only"]);
+        assert_eq!(tokens[0].source(), "intake:ames-discovery");
+    }
+
+    #[test]
+    fn intake_token_value_is_never_printed_or_serialised() {
+        let config = security_yaml(
+            "  intake_tokens:\n    - client_id: ames-discovery\n      token: do-not-print-me\n      dedupe_key_prefix: \"ames-hil:\"\n",
+        )
+        .expect("valid intake token");
+        assert!(!format!("{config:?}").contains("do-not-print-me"));
+        assert!(format!("{:?}", config.security.intake_tokens[0]).contains("[redacted]"));
+        assert!(
+            !serde_json::to_string(&config)
+                .expect("json")
+                .contains("do-not-print-me")
+        );
+        assert!(
+            !serde_yaml::to_string(&config)
+                .expect("yaml")
+                .contains("do-not-print-me")
+        );
+    }
+
+    #[test]
+    fn intake_tokens_that_cannot_be_scoped_or_are_ambiguous_are_refused() {
+        for security in [
+            // No client id, even while the token itself is unset.
+            "  intake_tokens:\n    - client_id: \"\"\n      token: \"\"\n      dedupe_key_prefix: \"x:\"\n",
+            "  intake_tokens:\n    - client_id: \" \"\n      token: t\n      dedupe_key_prefix: \"x:\"\n",
+            // No dedupe-key prefix would let the client claim any key.
+            "  intake_tokens:\n    - client_id: c\n      token: t\n      dedupe_key_prefix: \" \"\n",
+            "  intake_tokens:\n    - client_id: c\n      token: t\n",
+            // The client id becomes part of the recorded source.
+            "  intake_tokens:\n    - client_id: \"a b\"\n      token: t\n      dedupe_key_prefix: \"x:\"\n",
+            // A misspelt field must not silently drop a restriction.
+            "  intake_tokens:\n    - client_id: c\n      token: t\n      dedupe_key_prefix: \"x:\"\n      required_tag: [human-only]\n",
+            // An intake token equal to the admin token would be an admin token.
+            "  admin_token: same\n  intake_tokens:\n    - client_id: c\n      token: same\n      dedupe_key_prefix: \"x:\"\n",
+            // Two clients sharing a token could not be told apart.
+            "  intake_tokens:\n    - client_id: a\n      token: t\n      dedupe_key_prefix: \"a:\"\n    - client_id: b\n      token: t\n      dedupe_key_prefix: \"b:\"\n",
+        ] {
+            assert!(
+                security_yaml(security).is_err(),
+                "accepted invalid intake tokens: {security}"
+            );
+        }
+    }
+
+    #[test]
+    fn shipped_config_declares_the_ames_intake_token_and_blocks_human_only_items() {
+        let raw =
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("config/conductor.yaml"))
+                .expect("shipped config");
+        let shipped: serde_yaml::Value = serde_yaml::from_str(&raw).expect("yaml");
+        let entry = &shipped["security"]["intake_tokens"][0];
+        assert_eq!(entry["client_id"].as_str(), Some("ames-discovery"));
+        assert_eq!(
+            entry["token"].as_str(),
+            Some("${CONDUCTOR_INTAKE_TOKEN_AMES_DISCOVERY}")
+        );
+        assert_eq!(entry["dedupe_key_prefix"].as_str(), Some("ames-hil:"));
+        assert_eq!(entry["required_tags"][0].as_str(), Some("human-only"));
+        assert!(
+            shipped["policy"]["blocked_action_keywords"]
+                .as_sequence()
+                .expect("keywords")
+                .iter()
+                .any(|keyword| keyword.as_str() == Some("human-only"))
+        );
     }
 }

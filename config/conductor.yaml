@@ -6,6 +6,14 @@ server:
 security:
   admin_token: "${CONDUCTOR_ADMIN_TOKEN}"
   allow_dashboard_without_token: false
+  # Least-privilege tokens that may only file held, unapproved work items
+  # (POST /api/v1/work-items) under their own dedupe_key prefix; every other
+  # route rejects them.  An entry whose variable is unset is disabled.
+  intake_tokens:
+    - client_id: ames-discovery
+      token: "${CONDUCTOR_INTAKE_TOKEN_AMES_DISCOVERY}"
+      dedupe_key_prefix: "ames-hil:"
+      required_tags: [human-only]
 
 storage:
   root_dir: "data"
@@ -191,6 +199,7 @@ policy:
     - "wipe"
     - "destroy"
     - "manual-procurement"
+    - "human-only"
 
 # Non-bypassable rollout protection for Conductor's own organisation-owned
 # platform services and repositories.  A sensitive execution must pass a
