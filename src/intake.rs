@@ -71,6 +71,58 @@ fn constant_time_eq(expected: &str, supplied: &str) -> bool {
         == 0
 }
 
+/// A caller that may only file held, unapproved work items: an intake token
+/// client, or a Customers identity holding `conductor:use` but not
+/// `conductor:control`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldFiler {
+    /// How refusals name the caller, e.g. `intake client 'ames-discovery'`.
+    pub label: String,
+    /// The `source` recorded on items the caller files.
+    pub source: String,
+    pub dedupe_key_prefix: String,
+    pub required_tags: Vec<String>,
+}
+
+impl HeldFiler {
+    pub fn for_intake(client: &IntakeToken) -> Self {
+        Self {
+            label: format!("intake client '{}'", client.client_id),
+            source: client.source(),
+            dedupe_key_prefix: client.dedupe_key_prefix.clone(),
+            required_tags: client.required_tags.clone(),
+        }
+    }
+
+    /// A Customers `conductor:use` caller.  Its items are recorded with the
+    /// source `customers:<user>`, and its `dedupe_key`s live in the
+    /// namespace `customers:<user>:` so it cannot claim another caller's
+    /// keys; a key sent without that prefix is placed in it.
+    pub fn for_customers(principal: &crate::auth::CustomersPrincipal) -> Self {
+        let source = principal.source();
+        Self {
+            label: format!("caller '{source}'"),
+            dedupe_key_prefix: format!("{source}:"),
+            source,
+            required_tags: Vec::new(),
+        }
+    }
+
+    /// Places a supplied `dedupe_key` in this caller's namespace when the
+    /// caller is a Customers identity (intake clients name the full key).
+    pub fn namespace_dedupe_key(&self, request: &mut NewWorkItem) {
+        if !self.source.starts_with("customers:") {
+            return;
+        }
+        if let Some(key) = request.dedupe_key.as_deref().map(str::trim)
+            && !key.is_empty()
+            && !key.starts_with(&self.dedupe_key_prefix)
+        {
+            request.dedupe_key = Some(format!("{}{key}", self.dedupe_key_prefix));
+        }
+    }
+}
+
 /// Check a request against the intake rules and apply the server-side
 /// values: the source becomes `intake:<client_id>`, an absent status becomes
 /// `on_hold` and an absent `verification_required` becomes true.  Returns
@@ -79,10 +131,19 @@ pub fn admit_intake_work_item(
     client: &IntakeToken,
     request: &mut NewWorkItem,
 ) -> Result<String, ApiError> {
+    admit_held_work_item(&HeldFiler::for_intake(client), request)
+}
+
+/// The held-item rules shared by intake clients and `conductor:use`
+/// callers (see the module documentation).
+pub fn admit_held_work_item(
+    client: &HeldFiler,
+    request: &mut NewWorkItem,
+) -> Result<String, ApiError> {
     let forbidden = |reason: String| {
         ApiError::forbidden(format!(
-            "intake client '{}' may not file this work item: {reason}",
-            client.client_id
+            "{} may not file this work item: {reason}",
+            client.label
         ))
     };
 
@@ -141,7 +202,7 @@ pub fn admit_intake_work_item(
     }
 
     request.dedupe_key = Some(dedupe_key.clone());
-    request.source = Some(client.source());
+    request.source = Some(client.source.clone());
     Ok(dedupe_key)
 }
 
@@ -153,15 +214,29 @@ pub fn existing_intake_item(
     client: &IntakeToken,
     existing: WorkItem,
 ) -> Result<WorkItem, ApiError> {
-    if existing.source == client.source() {
+    existing_held_item(&HeldFiler::for_intake(client), existing)
+}
+
+/// [`existing_intake_item`] for any held filer.
+pub fn existing_held_item(client: &HeldFiler, existing: WorkItem) -> Result<WorkItem, ApiError> {
+    if existing.source == client.source {
         Ok(existing)
     } else {
         Err(ApiError::conflict(format!(
-            "a work item with dedupe_key '{}' already exists and was not filed by intake client '{}'",
+            "a work item with dedupe_key '{}' already exists and was not filed by {}",
             existing.dedupe_key.as_deref().unwrap_or_default(),
-            client.client_id
+            client.label
         )))
     }
+}
+
+/// True for an item filed through a held filer (an intake token or a
+/// `conductor:use` Customers caller).  Neither the automatic-execution path
+/// (`policy.require_admin_approval: false`) nor the AI approval loop may
+/// approve such an item: only a `conductor:control` caller or the admin
+/// token can, so an agent can never file work and have it run unreviewed.
+pub fn is_held_filer_source(source: &str) -> bool {
+    source.starts_with("intake:") || source.starts_with("customers:")
 }
 
 #[cfg(test)]
@@ -225,5 +300,98 @@ mod tests {
         assert_eq!(request.status, Some(WorkStatus::OnHold));
         assert_eq!(request.verification_required, Some(true));
         assert_eq!(request.source.as_deref(), Some("intake:ames-discovery"));
+    }
+
+    fn customers_filer() -> HeldFiler {
+        HeldFiler::for_customers(&crate::auth::CustomersPrincipal {
+            user: "svc-conductor-agent".to_string(),
+            identity_type: "service_account".to_string(),
+            level: Some(crate::auth::AccessLevel::Use),
+        })
+    }
+
+    #[test]
+    fn customers_callers_file_held_items_in_their_own_key_namespace() {
+        let filer = customers_filer();
+        assert_eq!(filer.source, "customers:svc-conductor-agent");
+        let mut request: NewWorkItem = serde_json::from_value(serde_json::json!({
+            "title": "t", "summary": "s", "dedupe_key": " docs-typo-1 ",
+        }))
+        .expect("request");
+        filer.namespace_dedupe_key(&mut request);
+        let key = admit_held_work_item(&filer, &mut request).expect("admitted");
+        assert_eq!(key, "customers:svc-conductor-agent:docs-typo-1");
+        assert_eq!(request.status, Some(WorkStatus::OnHold));
+        assert_eq!(request.verification_required, Some(true));
+        assert_eq!(
+            request.source.as_deref(),
+            Some("customers:svc-conductor-agent")
+        );
+
+        // A key already in the namespace is kept, not prefixed twice.
+        let mut again: NewWorkItem = serde_json::from_value(serde_json::json!({
+            "title": "t", "summary": "s",
+            "dedupe_key": "customers:svc-conductor-agent:docs-typo-1",
+        }))
+        .expect("request");
+        filer.namespace_dedupe_key(&mut again);
+        assert_eq!(
+            admit_held_work_item(&filer, &mut again).expect("admitted"),
+            "customers:svc-conductor-agent:docs-typo-1"
+        );
+    }
+
+    #[test]
+    fn customers_callers_need_a_key_and_cannot_approve() {
+        let filer = customers_filer();
+        let mut missing: NewWorkItem =
+            serde_json::from_value(serde_json::json!({"title": "t", "summary": "s"}))
+                .expect("request");
+        filer.namespace_dedupe_key(&mut missing);
+        assert!(admit_held_work_item(&filer, &mut missing).is_err());
+
+        for field in ["execution_approved", "admin_override"] {
+            let mut request: NewWorkItem = serde_json::from_value(serde_json::json!({
+                "title": "t", "summary": "s", "dedupe_key": "k", field: true,
+            }))
+            .expect("request");
+            filer.namespace_dedupe_key(&mut request);
+            let error = admit_held_work_item(&filer, &mut request).expect_err(field);
+            assert_eq!(error.status(), axum::http::StatusCode::FORBIDDEN);
+            assert!(
+                error
+                    .message()
+                    .contains("caller 'customers:svc-conductor-agent'"),
+                "{}",
+                error.message()
+            );
+        }
+    }
+
+    #[test]
+    fn intake_namespacing_is_left_to_the_client() {
+        let filer = HeldFiler::for_intake(&client("x"));
+        let mut request: NewWorkItem = serde_json::from_value(serde_json::json!({
+            "title": "t", "summary": "s", "dedupe_key": "other:1", "tags": ["human-only"],
+        }))
+        .expect("request");
+        filer.namespace_dedupe_key(&mut request);
+        assert_eq!(request.dedupe_key.as_deref(), Some("other:1"));
+        assert!(admit_held_work_item(&filer, &mut request).is_err());
+    }
+
+    #[test]
+    fn held_filer_sources_are_recognised() {
+        assert!(is_held_filer_source("intake:ames-discovery"));
+        assert!(is_held_filer_source("customers:alice"));
+        for source in [
+            "planner",
+            "formal_gap_catalogue",
+            "manual",
+            "",
+            "customer:alice",
+        ] {
+            assert!(!is_held_filer_source(source), "{source}");
+        }
     }
 }

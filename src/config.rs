@@ -66,8 +66,27 @@ pub struct ServerConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SecurityConfig {
+    /// Holds `conductor:control`.  Compared in constant time.
     pub admin_token: Option<String>,
+    /// Admits unauthenticated reads (`conductor:observe` routes).  Off in
+    /// production.
     pub allow_dashboard_without_token: bool,
+    /// Customers `/api/session` URL.  When set, a bearer that is neither the
+    /// admin token nor an intake token is checked there, and the identity's
+    /// `service_access.<customers_service_key>` level (`observe`, `use` or
+    /// `control`) decides what it may do.  See `crate::auth`.
+    pub customers_session_url: Option<String>,
+    /// The `service_access` key Conductor reads (default `conductor`).
+    pub customers_service_key: String,
+    /// How long a Customers answer for a token is reused (default 30 s,
+    /// at most 300 s; refusals are reused for at most 2 s).
+    pub customers_cache_ttl_seconds: u64,
+    /// Timeout for one Customers session check (default 5 s).
+    pub customers_timeout_seconds: u64,
+    /// Local development only: with no admin token and no Customers session
+    /// URL, serve the API without authentication.  Without this flag such a
+    /// Conductor fails closed (every authenticated route answers 503).
+    pub insecure_allow_unauthenticated: bool,
     /// Least-privilege bearer tokens for services that may only file work
     /// items for a human (`POST /api/v1/work-items`), never approve, change
     /// or execute them, and never read anything.  See `IntakeToken`.
@@ -568,6 +587,11 @@ impl Default for SecurityConfig {
         Self {
             admin_token: None,
             allow_dashboard_without_token: false,
+            customers_session_url: None,
+            customers_service_key: "conductor".to_string(),
+            customers_cache_ttl_seconds: 30,
+            customers_timeout_seconds: 5,
+            insecure_allow_unauthenticated: false,
             intake_tokens: Vec::new(),
         }
     }
@@ -896,6 +920,7 @@ impl ConductorConfig {
         }
         normalize_optional_string(&mut self.server.public_base_url);
         normalize_optional_string(&mut self.security.admin_token);
+        normalize_customers_auth(&mut self.security)?;
         normalize_intake_tokens(&mut self.security)?;
         if self.discovery.refresh_interval_seconds == 0 {
             self.discovery.refresh_interval_seconds = 180;
@@ -1462,6 +1487,36 @@ fn normalize_shared_storage_integration(config: &mut SharedStorageIntegrationCon
     normalize_optional_path(&mut config.mount_path);
 }
 
+/// Trim the Customers session settings and refuse values that would widen
+/// access by accident: a session URL that is not http(s), or an empty or
+/// malformed service key.
+fn normalize_customers_auth(security: &mut SecurityConfig) -> Result<()> {
+    normalize_optional_string(&mut security.customers_session_url);
+    if let Some(url) = security.customers_session_url.as_deref()
+        && !(url.starts_with("http://") || url.starts_with("https://"))
+    {
+        return Err(anyhow!(
+            "security.customers_session_url must be an http(s) URL"
+        ));
+    }
+    security.customers_service_key = security.customers_service_key.trim().to_string();
+    if security.customers_service_key.is_empty()
+        || !security
+            .customers_service_key
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        return Err(anyhow!(
+            "security.customers_service_key must be a non-empty service key (ASCII letters, digits, '-', '_' and '.')"
+        ));
+    }
+    security.customers_cache_ttl_seconds = security.customers_cache_ttl_seconds.min(300);
+    if security.customers_timeout_seconds == 0 {
+        security.customers_timeout_seconds = 5;
+    }
+    Ok(())
+}
+
 /// Trim every intake token entry, refuse an entry that cannot be scoped
 /// (no client id or no dedupe-key prefix) or that would be ambiguous, and
 /// drop entries whose token is empty.
@@ -1844,6 +1899,82 @@ mod intake_token_config_tests {
                 .expect("keywords")
                 .iter()
                 .any(|keyword| keyword.as_str() == Some("human-only"))
+        );
+    }
+}
+
+#[cfg(test)]
+mod customers_auth_config_tests {
+    use super::*;
+
+    fn security_yaml(security: &str) -> Result<ConductorConfig> {
+        let mut config: ConductorConfig = serde_yaml::from_str(&format!("security:\n{security}"))?;
+        config.normalize()?;
+        Ok(config)
+    }
+
+    #[test]
+    fn customers_auth_is_off_and_the_dev_flag_is_off_by_default() {
+        let security = SecurityConfig::default();
+        assert_eq!(security.customers_session_url, None);
+        assert_eq!(security.customers_service_key, "conductor");
+        assert_eq!(security.customers_cache_ttl_seconds, 30);
+        assert!(!security.insecure_allow_unauthenticated);
+    }
+
+    #[test]
+    fn customers_settings_are_trimmed_and_bounded() {
+        let config = security_yaml(
+            "  customers_session_url: \" http://customers.customers.svc.cluster.local:5010/api/session \"\n  customers_service_key: \" conductor \"\n  customers_cache_ttl_seconds: 9000\n  customers_timeout_seconds: 0\n",
+        )
+        .expect("valid settings");
+        assert_eq!(
+            config.security.customers_session_url.as_deref(),
+            Some("http://customers.customers.svc.cluster.local:5010/api/session")
+        );
+        assert_eq!(config.security.customers_service_key, "conductor");
+        assert_eq!(config.security.customers_cache_ttl_seconds, 300);
+        assert_eq!(config.security.customers_timeout_seconds, 5);
+
+        // An unset ${ENV} renders as an empty string: Customers auth stays off.
+        let unset = security_yaml("  customers_session_url: \"\"\n").expect("empty url");
+        assert_eq!(unset.security.customers_session_url, None);
+    }
+
+    #[test]
+    fn customers_settings_that_could_widen_access_are_refused() {
+        for security in [
+            "  customers_session_url: \"customers:5010/api/session\"\n",
+            "  customers_session_url: \"file:///etc/passwd\"\n",
+            "  customers_service_key: \"\"\n",
+            "  customers_service_key: \"conductor control\"\n",
+            "  customers_service_key: \"*\"\n",
+        ] {
+            assert!(
+                security_yaml(security).is_err(),
+                "accepted invalid Customers settings: {security}"
+            );
+        }
+    }
+
+    #[test]
+    fn shipped_config_keeps_the_dev_flag_off_and_reads_the_session_url_from_env() {
+        let raw =
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("config/conductor.yaml"))
+                .expect("shipped config");
+        let shipped: serde_yaml::Value = serde_yaml::from_str(&raw).expect("yaml");
+        let security = &shipped["security"];
+        assert_eq!(
+            security["insecure_allow_unauthenticated"],
+            serde_yaml::Value::Bool(false)
+        );
+        assert_eq!(
+            security["customers_session_url"].as_str(),
+            Some("${CONDUCTOR_CUSTOMERS_SESSION_URL}")
+        );
+        assert_eq!(
+            security["customers_service_key"].as_str(),
+            Some("conductor")
         );
     }
 }
