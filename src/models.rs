@@ -553,6 +553,41 @@ pub struct WorkItemListPage {
     pub total: usize,
 }
 
+/// Newest work-item notes kept on the row.
+///
+/// Notes are an operator-facing history, not the audit trail (that is
+/// `conductor_events`). Planner and executor loops append status notes on
+/// every pass, and without a bound one item reached 59,000 notes: every
+/// work-item list then decompressed and parsed tens of megabytes of JSON.
+pub const WORK_ITEM_NOTES_RETAINED: usize = 200;
+
+/// The note text without a leading RFC 3339 timestamp, so repeats of one
+/// message written at different times compare equal.
+fn note_message(note: &str) -> &str {
+    match note.split_once(' ') {
+        Some((stamp, rest)) if DateTime::parse_from_rfc3339(stamp).is_ok() => rest,
+        _ => note,
+    }
+}
+
+/// Bound a note history for storage: each distinct message keeps only its
+/// newest copy (in its original position), then only the newest
+/// [`WORK_ITEM_NOTES_RETAINED`] notes are kept. Idempotent.
+pub fn compact_work_item_notes(notes: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut newest_first = Vec::new();
+    for note in notes.iter().rev() {
+        if newest_first.len() == WORK_ITEM_NOTES_RETAINED {
+            break;
+        }
+        if seen.insert(note_message(note)) {
+            newest_first.push(note.clone());
+        }
+    }
+    newest_first.reverse();
+    newest_first
+}
+
 impl WorkItem {
     pub fn from_new(input: NewWorkItem) -> Self {
         let now = now_utc();
@@ -2058,5 +2093,42 @@ mod tests {
         assert!(value.get("concurrency_base").is_none());
         let decoded: WorkItem = serde_json::from_value(value).expect("decode");
         assert!(decoded.concurrency_base().is_none());
+    }
+
+    #[test]
+    fn compacted_notes_keep_the_newest_copy_of_each_message() {
+        let notes = vec![
+            "2026-12-01T00:00:00+00:00 planner refreshed recommendation".to_string(),
+            "started".to_string(),
+            "2026-12-02T00:00:00+00:00 planner refreshed recommendation".to_string(),
+            "automatic execution upgraded protected-target rollout from direct to canary"
+                .to_string(),
+            "automatic execution upgraded protected-target rollout from direct to canary"
+                .to_string(),
+            "2026-12-03T00:00:00.5Z execution failed: timed out".to_string(),
+        ];
+        let compacted = compact_work_item_notes(&notes);
+        assert_eq!(
+            compacted,
+            vec![
+                "started".to_string(),
+                "2026-12-02T00:00:00+00:00 planner refreshed recommendation".to_string(),
+                "automatic execution upgraded protected-target rollout from direct to canary"
+                    .to_string(),
+                "2026-12-03T00:00:00.5Z execution failed: timed out".to_string(),
+            ]
+        );
+        assert_eq!(compact_work_item_notes(&compacted), compacted, "idempotent");
+    }
+
+    #[test]
+    fn compacted_notes_are_bounded_to_the_newest() {
+        let notes = (0..WORK_ITEM_NOTES_RETAINED + 50)
+            .map(|index| format!("2026-12-01T00:00:00+00:00 note {index}"))
+            .collect::<Vec<_>>();
+        let compacted = compact_work_item_notes(&notes);
+        assert_eq!(compacted.len(), WORK_ITEM_NOTES_RETAINED);
+        assert_eq!(compacted.first(), notes.get(50));
+        assert_eq!(compacted.last(), notes.last());
     }
 }

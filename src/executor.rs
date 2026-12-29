@@ -33,6 +33,21 @@ use crate::{
 pub type ExecutionEventCallback = Arc<dyn Fn(ConductorEvent) + Send + Sync>;
 
 const REFINER_EXECUTION_PLAN_PATH: &str = "/api/execution/plan";
+
+/// Output budget Conductor asks Refiner to give its execution plan.
+///
+/// Refiner's default is 900 tokens. The local pool runs reasoning models,
+/// which spend that much before they write the plan JSON, so every provider
+/// failed and Gail answered with its degraded safety fallback plan.
+const EXECUTION_PLAN_MAX_OUTPUT_TOKENS: u32 = crate::GAIL_JSON_MAX_OUTPUT_TOKENS;
+
+/// First wait before a work item whose plan came back degraded is tried
+/// again; it doubles for each further degraded plan, up to the maximum.
+const DEGRADED_PLAN_RETRY_BASE_SECONDS: i64 = 30 * 60;
+const DEGRADED_PLAN_RETRY_MAX_SECONDS: i64 = 6 * 60 * 60;
+const DEGRADED_PLAN_NOTE: &str = "execution plan was Gail's degraded safety fallback";
+// Refiner's own default (900) is too small for the reasoning pool.
+const _: () = assert!(EXECUTION_PLAN_MAX_OUTPUT_TOKENS >= 4_096);
 const DEFAULT_REFINER_LLM_MAX_TOKENS: i64 = 16_384;
 // Discovery and health integrations use a short timeout, but Refiner job
 // payloads include bounded logs and metrics and can take longer to read while
@@ -974,6 +989,7 @@ async fn dispatch_claimed_work_item_inner(
                 "provider": config.execution.llm_provider,
                 "model": config.execution.llm_model,
                 "codingagent": config.execution.coding_agent,
+                "max_tokens": EXECUTION_PLAN_MAX_OUTPUT_TOKENS,
             }),
         ),
         &mut execution,
@@ -995,6 +1011,20 @@ async fn dispatch_claimed_work_item_inner(
             .await;
         }
     };
+    if plan_response_is_degraded_fallback(&plan_response) {
+        // Every provider failed and Gail answered with its safety fallback.
+        // That is a capacity or budget fault, not a fault of this work item:
+        // requeue it with a backoff instead of failing it or building a job
+        // from a placeholder plan.
+        return defer_degraded_plan(
+            repository,
+            item,
+            &mut execution,
+            event_callback,
+            &plan_response,
+        )
+        .await;
+    }
     if let Err(error) = validate_refiner_plan_response(&plan_response) {
         return finalize_execution_failure(
             repository,
@@ -2293,6 +2323,91 @@ fn build_refiner_prompt(
         rollout_context = rollout_context,
         verification = verification,
     )
+}
+
+/// Whether Refiner relayed Gail's degraded safety fallback instead of a plan.
+///
+/// Gail names the fallback's model `degraded_safety`; Refiner copies the
+/// provider and model of the answer into its plan response.
+fn plan_response_is_degraded_fallback(response: &Value) -> bool {
+    ["model", "final_model"].iter().any(|key| {
+        response
+            .get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|model| model.trim().eq_ignore_ascii_case("degraded_safety"))
+    }) || response
+        .pointer("/gail/status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| status.eq_ignore_ascii_case("degraded"))
+}
+
+/// The wait before a work item whose plan was degraded `previous` times in
+/// a row is planned again.
+fn degraded_plan_retry_delay_seconds(previous: usize) -> i64 {
+    let factor = 1_i64 << previous.min(8);
+    DEGRADED_PLAN_RETRY_BASE_SECONDS
+        .saturating_mul(factor)
+        .min(DEGRADED_PLAN_RETRY_MAX_SECONDS)
+}
+
+/// Record a degraded plan as blocked and schedule the item again later.
+///
+/// The item keeps its approval and is not counted as a failure, so the
+/// bounded retry policy is not spent on a fault of the AI pool.
+async fn defer_degraded_plan(
+    repository: &dyn ConductorRepository,
+    item: &mut WorkItem,
+    execution: &mut WorkExecution,
+    event_callback: Option<&ExecutionEventCallback>,
+    plan_response: &Value,
+) -> Result<WorkExecution> {
+    let previous = item
+        .notes
+        .iter()
+        .rev()
+        .take(20)
+        .filter(|note| note.contains(DEGRADED_PLAN_NOTE))
+        .count();
+    let delay = degraded_plan_retry_delay_seconds(previous);
+    let now = crate::models::now_utc();
+    let retry_at = now + ChronoDuration::seconds(delay);
+    let message = format!(
+        "{DEGRADED_PLAN_NOTE} (every AI provider failed); retrying after {}",
+        retry_at.to_rfc3339()
+    );
+    execution.error = Some(message.clone());
+    execution.policy = json!({
+        "verdict": "blocked",
+        "risk_level": "ai_capacity",
+        "reasons": [message.clone()],
+        "retry_at": retry_at,
+    });
+    execution.latest_payload = json!({"plan_response": plan_response});
+    execution.mark_status(ExecutionStatus::Blocked);
+    if operator_interruption(item).is_none() {
+        item.status = WorkStatus::Scheduled;
+        item.scheduled_for = Some(retry_at);
+        item.progress_pct = 0;
+    }
+    item.notes.push(format!("{} {}", now.to_rfc3339(), message));
+    item.touch_execution(execution.id, execution.policy.clone());
+    repository.upsert_work_execution(execution).await?;
+    repository.save_work_item(item).await?;
+    emit_execution_event(
+        event_callback,
+        "execution.deferred",
+        message,
+        Some(item),
+        Some(execution),
+        Some("blocked"),
+        json!({
+            "reason": "degraded_plan",
+            "retry_at": retry_at,
+            "previous_degraded_plans": previous,
+            "max_output_tokens": EXECUTION_PLAN_MAX_OUTPUT_TOKENS,
+        }),
+    );
+    Ok(execution.clone())
 }
 
 fn validate_refiner_plan_response(response: &Value) -> Result<()> {
@@ -6103,5 +6218,27 @@ mod tests {
         );
 
         github_handle.abort();
+    }
+
+    #[test]
+    fn degraded_fallback_plans_are_recognised() {
+        assert!(plan_response_is_degraded_fallback(
+            &json!({"summary": "s", "steps": ["a"], "provider": "gail", "model": "degraded_safety"})
+        ));
+        assert!(plan_response_is_degraded_fallback(
+            &json!({"requirements_text": "r", "gail": {"status": "degraded"}})
+        ));
+        assert!(!plan_response_is_degraded_fallback(
+            &json!({"summary": "s", "steps": ["a"], "provider": "openai", "model": "qwen4:35b-a3b"})
+        ));
+    }
+
+    #[test]
+    fn degraded_plan_retries_back_off_to_a_bound() {
+        assert_eq!(degraded_plan_retry_delay_seconds(0), 30 * 60);
+        assert_eq!(degraded_plan_retry_delay_seconds(1), 60 * 60);
+        assert_eq!(degraded_plan_retry_delay_seconds(3), 4 * 60 * 60);
+        assert_eq!(degraded_plan_retry_delay_seconds(4), 6 * 60 * 60);
+        assert_eq!(degraded_plan_retry_delay_seconds(50), 6 * 60 * 60);
     }
 }

@@ -12,6 +12,7 @@ use crate::{
         ImprovementCycle, MaintenanceObservation, RepositorySnapshot, ResearchProject,
         ServiceMetricSample, ServiceSnapshot, TraceabilityLink, WorkExecution, WorkItem,
         WorkItemListFilter, WorkItemListPage, WorkItemPatch, WorkItemVersionConflict,
+        compact_work_item_notes,
     },
     repository::ConductorRepository,
 };
@@ -19,6 +20,8 @@ use crate::{
 /// Record a stored change: bump the row version and refresh the snapshot
 /// that reads hand out as their concurrency base.
 fn stamp_stored_work_item(item: &mut WorkItem, version: i64) {
+    // Same bound the Postgres store applies on write.
+    item.notes = compact_work_item_notes(&item.notes);
     item.version = version;
     item.capture_concurrency_base();
 }
