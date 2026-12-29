@@ -865,30 +865,44 @@ async fn latest_releases(
     )
     .await?;
     let prefix = latest.tag_prefix.as_deref().unwrap_or_default();
+    let info = |release: &Value| -> Option<ReleaseInfo> {
+        let tag = release["tag_name"].as_str()?;
+        (release["draft"] != true && tag.starts_with(prefix)).then(|| ReleaseInfo {
+            repository: latest.repository.clone(),
+            tag: tag.to_string(),
+            published_at: release["published_at"]
+                .as_str()
+                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                .map(|value| value.with_timezone(&Utc)),
+            prerelease: release["prerelease"] == true,
+        })
+    };
     let releases = payload
         .as_array()
         .ok_or_else(|| anyhow!("GitHub releases payload is not a list"))?
         .iter()
-        .filter(|release| release["draft"] != true)
-        .filter_map(|release| {
-            let tag = release["tag_name"].as_str()?;
-            tag.starts_with(prefix).then(|| ReleaseInfo {
-                repository: latest.repository.clone(),
-                tag: tag.to_string(),
-                published_at: release["published_at"]
-                    .as_str()
-                    .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-                    .map(|value| value.with_timezone(&Utc)),
-                prerelease: release["prerelease"] == true,
-            })
-        })
+        .filter_map(info)
         .collect::<Vec<_>>();
     let newest = releases.iter().max_by_key(|r| r.published_at).cloned();
-    let stable = releases
+    // Frequent build prereleases can push the newest stable release out of the
+    // first page; GitHub's `releases/latest` names it directly.
+    let stable = match releases
         .iter()
         .filter(|r| !r.prerelease)
         .max_by_key(|r| r.published_at)
-        .cloned();
+    {
+        Some(stable) => Some(stable.clone()),
+        None => github_json(
+            client,
+            config,
+            &format!("repos/{}/releases/latest", latest.repository),
+        )
+        .await
+        .ok()
+        .as_ref()
+        .and_then(info)
+        .filter(|release| !release.prerelease),
+    };
     Ok((newest, stable))
 }
 
