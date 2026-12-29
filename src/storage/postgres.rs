@@ -18,7 +18,7 @@ use crate::{
         MaintenanceObservation, RepositorySnapshot, ResearchProject, RolloutStrategy, RunStatus,
         ServiceHealth, ServiceMetricSample, ServiceSnapshot, TraceabilityLink, WorkExecution,
         WorkItem, WorkItemListFilter, WorkItemListPage, WorkItemPatch, WorkItemVersionConflict,
-        WorkStatus,
+        WorkStatus, compact_work_item_notes,
     },
     repository::{ConductorRepository, WORK_ITEM_WRITE_ATTEMPTS},
 };
@@ -522,9 +522,10 @@ impl ConductorRepository for PostgresRepository {
     }
 
     async fn list_work_items(&self) -> Result<Vec<WorkItem>> {
-        let rows = sqlx::query("SELECT * FROM work_items ORDER BY priority DESC, updated_at DESC")
-            .fetch_all(&self.pool)
-            .await?;
+        let sql = format!(
+            "SELECT {WORK_ITEM_COLUMNS} FROM work_items ORDER BY priority DESC, updated_at DESC"
+        );
+        let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
         rows.into_iter().map(map_work_item).collect()
     }
 
@@ -547,9 +548,9 @@ impl ConductorRepository for PostgresRepository {
         .bind(search)
         .fetch_one(&self.pool)
         .await?;
-        let rows = sqlx::query(
+        let sql = format!(
             r#"
-            SELECT *
+            SELECT {WORK_ITEM_COLUMNS}
             FROM work_items
             WHERE ($1::text IS NULL OR status = $1)
               AND ($2::text IS NULL OR target_service = $2)
@@ -557,15 +558,16 @@ impl ConductorRepository for PostgresRepository {
                    OR strpos(lower(summary), lower($3)) > 0)
             ORDER BY priority DESC, updated_at DESC, id ASC
             LIMIT $4 OFFSET $5
-            "#,
-        )
-        .bind(status)
-        .bind(target_service)
-        .bind(search)
-        .bind(filter.limit as i64)
-        .bind(filter.offset as i64)
-        .fetch_all(&self.pool)
-        .await?;
+            "#
+        );
+        let rows = sqlx::query(&sql)
+            .bind(status)
+            .bind(target_service)
+            .bind(search)
+            .bind(filter.limit as i64)
+            .bind(filter.offset as i64)
+            .fetch_all(&self.pool)
+            .await?;
         Ok(WorkItemListPage {
             items: rows
                 .into_iter()
@@ -576,7 +578,8 @@ impl ConductorRepository for PostgresRepository {
     }
 
     async fn get_work_item(&self, id: Uuid) -> Result<Option<WorkItem>> {
-        let row = sqlx::query("SELECT * FROM work_items WHERE id = $1")
+        let sql = format!("SELECT {WORK_ITEM_COLUMNS} FROM work_items WHERE id = $1");
+        let row = sqlx::query(&sql)
             .bind(id)
             .fetch_optional(&self.pool)
             .await?;
@@ -621,7 +624,8 @@ impl ConductorRepository for PostgresRepository {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let row = sqlx::query("SELECT * FROM work_items WHERE dedupe_key = $1")
+        let sql = format!("SELECT {WORK_ITEM_COLUMNS} FROM work_items WHERE dedupe_key = $1");
+        let row = sqlx::query(&sql)
             .bind(trimmed)
             .fetch_optional(&self.pool)
             .await?;
@@ -693,7 +697,7 @@ impl ConductorRepository for PostgresRepository {
         for row in candidate_rows {
             let id: Uuid = row.try_get("id")?;
             let claim_token = Uuid::new_v4();
-            let row = sqlx::query(
+            let sql = format!(
                 r#"
                 UPDATE work_items
                 SET claimed_by = $2,
@@ -702,16 +706,17 @@ impl ConductorRepository for PostgresRepository {
                     updated_at = $5,
                     version = version + 1
                 WHERE id = $1
-                RETURNING *
-                "#,
-            )
-            .bind(id)
-            .bind(claimed_by)
-            .bind(claim_expires_at)
-            .bind(claim_token)
-            .bind(now)
-            .fetch_one(&mut *tx)
-            .await?;
+                RETURNING {WORK_ITEM_COLUMNS}
+                "#
+            );
+            let row = sqlx::query(&sql)
+                .bind(id)
+                .bind(claimed_by)
+                .bind(claim_expires_at)
+                .bind(claim_token)
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await?;
             claimed.push(map_work_item(row)?);
         }
 
@@ -783,7 +788,7 @@ impl ConductorRepository for PostgresRepository {
 
         let claim_token = Uuid::new_v4();
         let claim_expires_at = now + ChronoDuration::seconds(claim_ttl_seconds as i64);
-        let row = sqlx::query(
+        let sql = format!(
             r#"
             UPDATE work_items
             SET claimed_by = $2,
@@ -792,16 +797,17 @@ impl ConductorRepository for PostgresRepository {
                 updated_at = $5,
                 version = version + 1
             WHERE id = $1
-            RETURNING *
-            "#,
-        )
-        .bind(id)
-        .bind(claimed_by)
-        .bind(claim_expires_at)
-        .bind(claim_token)
-        .bind(now)
-        .fetch_one(&mut *tx)
-        .await?;
+            RETURNING {WORK_ITEM_COLUMNS}
+            "#
+        );
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .bind(claimed_by)
+            .bind(claim_expires_at)
+            .bind(claim_token)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(Some(map_work_item(row)?))
     }
@@ -1155,6 +1161,16 @@ impl ConductorRepository for PostgresRepository {
     }
 }
 
+/// Every work-item column `map_work_item` reads, for the work-item queries.
+///
+/// Named rather than `SELECT *` so a later column (an archive, a large
+/// payload) is not fetched by the list reads without a deliberate change.
+const WORK_ITEM_COLUMNS: &str = "id, dedupe_key, title, summary, target_service, status, priority, \
+    progress_pct, admin_override, source, tags, plan, notes, scheduled_for, started_at, finished_at, \
+    created_at, updated_at, execution_approved, verification_required, last_execution_id, last_policy, \
+    depends_on, claimed_by, claim_expires_at, claim_token, delivery_stage, validated_stages, \
+    rollout_strategy, approval_metadata, version";
+
 /// Column list and values for a work-item write.  `$31` is the version the
 /// writer read; a fresh insert stores `$31 + 1`.
 const WORK_ITEM_INSERT_SQL: &str = r#"
@@ -1238,7 +1254,7 @@ fn bind_work_item<'q>(
         .bind(Json(item.plan.clone()))
         .bind(Json(item.approval_metadata.clone()))
         .bind(Json(item.depends_on.clone()))
-        .bind(Json(item.notes.clone()))
+        .bind(Json(compact_work_item_notes(&item.notes)))
         .bind(item.scheduled_for)
         .bind(&item.claimed_by)
         .bind(item.claim_expires_at)
