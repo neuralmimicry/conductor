@@ -74,6 +74,7 @@ pub fn build_router(service: ConductorService) -> Router {
         .nest_service("/assets", ServeDir::new("assets"))
         .route("/api/v1/summary", get(summary))
         .route("/api/v1/host-recovery", get(host_recovery_status))
+        .route("/api/v1/version-drift", get(version_drift_status))
         .route("/api/v1/maintenance-windows", get(maintenance_windows))
         .route(
             "/api/v1/maintenance-windows/{proposal_id}/decision",
@@ -195,6 +196,14 @@ async fn host_recovery_status(
 ) -> ApiResult<Json<serde_json::Value>> {
     service.authorize_read(&headers).await?;
     Ok(Json(service.host_recovery_status().await?))
+}
+
+async fn version_drift_status(
+    State(service): State<ConductorService>,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    service.authorize_read(&headers).await?;
+    Ok(Json(crate::version_drift::status_payload(&service.config)))
 }
 
 #[derive(Debug, Deserialize)]

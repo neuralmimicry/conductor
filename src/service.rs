@@ -2721,6 +2721,59 @@ impl ConductorService {
         Ok(cycle)
     }
 
+    pub async fn run_version_tracking_cycle(&self) -> Result<()> {
+        let services = self.repository.list_service_snapshots().await?;
+        let previous_rollouts = crate::version_drift::latest_report()
+            .map(|report| report.rollouts.len())
+            .unwrap_or(0);
+        let report = crate::version_drift::run_cycle(&self.http, &self.config, &services).await?;
+        let drifted = report
+            .targets
+            .iter()
+            .filter(|target| target.status == crate::version_drift::DriftStatus::Drift)
+            .map(|target| target.key.clone())
+            .collect::<Vec<_>>();
+        let lagging = report
+            .release_lag
+            .iter()
+            .filter(|lag| lag.lagging)
+            .map(|lag| lag.repository.clone())
+            .collect::<Vec<_>>();
+        let new_rollouts = report
+            .rollouts
+            .iter()
+            .skip(previous_rollouts.min(report.rollouts.len()))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut event = ConductorEvent::new(
+            "version_drift.assessed",
+            format!(
+                "{} of {} tracked target(s) drifted; {} repository(ies) lag their releases; {} plan step(s)",
+                drifted.len(),
+                report.targets.len(),
+                lagging.len(),
+                report.plan.len()
+            ),
+            json!({
+                "drifted": drifted,
+                "release_lag": lagging,
+                "plan_steps": report.plan.len(),
+                "rollouts": new_rollouts,
+                "errors": report.errors,
+            }),
+        );
+        event.status = Some(
+            if drifted.is_empty() {
+                "in_sync"
+            } else {
+                "drift"
+            }
+            .to_string(),
+        );
+        self.publish_event(event);
+        Ok(())
+    }
+
     pub async fn run_ai_approval_cycle(&self) -> Result<usize> {
         let result = self.run_ai_approval_cycle_inner().await;
         record_approval_cycle(result.is_ok());
@@ -5950,6 +6003,22 @@ pub fn spawn_background_loops(service: ConductorService) {
             .await;
         }
     });
+
+    if service.config.version_tracking.enabled {
+        let tracking_service = service.clone();
+        let tracking_interval =
+            Duration::from_secs(service.config.version_tracking.interval_seconds.max(60));
+        tokio::spawn(async move {
+            // Discovery publishes the Prometheus and Continuum snapshots first.
+            tokio::time::sleep(Duration::from_secs(45)).await;
+            loop {
+                if let Err(error) = tracking_service.run_version_tracking_cycle().await {
+                    tracing::warn!(error = %error, "version tracking cycle failed");
+                }
+                tokio::time::sleep(tracking_interval).await;
+            }
+        });
+    }
 
     if service.config.recovery.enabled {
         let recovery_service = service.clone();

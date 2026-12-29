@@ -53,6 +53,9 @@ pub struct ConductorConfig {
     pub host_recovery: HostRecoveryConfig,
     /// Shared-chassis maintenance planning for paired Centriq modules.
     pub maintenance: MaintenanceConfig,
+    /// Desired-versus-running version tracking, release lag and governed
+    /// convergence.  Disabled by default.
+    pub version_tracking: crate::version_drift::VersionTrackingConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -568,6 +571,7 @@ impl Default for ConductorConfig {
             recovery: RecoveryConfig::default(),
             host_recovery: HostRecoveryConfig::default(),
             maintenance: MaintenanceConfig::default(),
+            version_tracking: crate::version_drift::VersionTrackingConfig::default(),
         }
     }
 }
@@ -918,6 +922,7 @@ impl ConductorConfig {
         if self.database.url.trim().is_empty() {
             return Err(anyhow!("database.url must not be empty"));
         }
+        self.version_tracking.normalize()?;
         normalize_optional_string(&mut self.server.public_base_url);
         normalize_optional_string(&mut self.security.admin_token);
         normalize_customers_auth(&mut self.security)?;

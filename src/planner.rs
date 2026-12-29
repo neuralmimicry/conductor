@@ -47,13 +47,16 @@ pub async fn run_planning_cycle(
         .list_service_metric_samples(None, services.len().saturating_mul(24).max(64))
         .await?;
     let trends = summarize_trends(&metric_samples);
-    let detected_findings = detect_findings(
+    let mut detected_findings = detect_findings(
         &services,
         &repositories,
         &trends,
         latest_discovery.as_ref().map(|run| run.id),
         &existing_findings,
     );
+    // Version drift, release lag and AI orchestration health come from the
+    // version-tracking loop; merge them so finding replacement keeps them.
+    detected_findings.extend(crate::version_drift::detected_findings(&existing_findings));
     let findings = detected_findings
         .iter()
         .map(|item| item.finding.clone())

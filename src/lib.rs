@@ -26,6 +26,7 @@ pub mod service;
 pub mod storage;
 pub mod trends;
 pub mod validation;
+pub mod version_drift;
 
 /// Output budget for Gail calls that answer with a small JSON object
 /// (planner actions, approval verdicts): room for reasoning and the answer.
