@@ -2790,6 +2790,11 @@ impl ConductorService {
         }
 
         let services = self.repository.list_service_snapshots().await?;
+        // Review against the executor's own policy, which includes the
+        // repository safety rules. A verdict on the repository-blind policy
+        // approved work the scheduler and executor then refuse, so the
+        // approved item never ran and nothing reported why.
+        let repositories = self.repository.list_repository_snapshots().await?;
         let work_items = self.repository.list_work_items().await?;
         let gail_base_url = services
             .iter()
@@ -2820,7 +2825,13 @@ impl ConductorService {
                         .find(|service| service.service_key == target)
                 });
                 !matches!(
-                    evaluate_work_item(&self.config, item, target_service).verdict,
+                    evaluate_work_item_with_repositories(
+                        &self.config,
+                        item,
+                        target_service,
+                        &repositories,
+                    )
+                    .verdict,
                     crate::models::PolicyVerdict::Blocked
                 )
             })
@@ -2831,6 +2842,7 @@ impl ConductorService {
         let approval_results = stream::iter(review_candidates.into_iter().map(|original| {
             let service = self.clone();
             let services = services.clone();
+            let repositories = repositories.clone();
             let work_items = work_items.clone();
             let gail_base_url = gail_base_url.map(ToOwned::to_owned);
             async move {
@@ -2839,7 +2851,12 @@ impl ConductorService {
                         .iter()
                         .find(|service| service.service_key == target)
                 });
-                let policy = evaluate_work_item(&service.config, &original, target_service);
+                let policy = evaluate_work_item_with_repositories(
+                    &service.config,
+                    &original,
+                    target_service,
+                    &repositories,
+                );
                 if matches!(policy.verdict, crate::models::PolicyVerdict::Blocked) {
                     return None;
                 }
@@ -10264,6 +10281,134 @@ mod tests {
             updated.approval_metadata["policy"]["verdict"].as_str(),
             Some("allowed")
         );
+
+        gail_handle.abort();
+    }
+
+    /// The reviewer sees exactly what the executor will enforce: an item the
+    /// repository safety policy blocks is not sent for approval, so it can
+    /// never sit approved but unrunnable.
+    #[tokio::test]
+    async fn ai_approval_cycle_skips_items_the_executor_policy_blocks() {
+        let (gail_base_url, gail_handle) = spawn_mock_gail(true).await;
+
+        let mut config = ConductorConfig::default();
+        config.execution.enabled = false;
+        config.integrations.atlassian.enabled = false;
+        config.integrations.gail.base_url = Some(gail_base_url);
+        config.policy.protected_services = vec![];
+        config.policy.protected_repo_roots = vec![];
+        config.policy.ai_approvals_enabled = true;
+
+        let repository = Arc::new(MemoryRepository::new());
+        let service_snapshot = ServiceSnapshot {
+            service_key: "conductor".to_string(),
+            display_name: "Conductor".to_string(),
+            kind: "tenant_service".to_string(),
+            role_name: "continuum_tenant_conductor".to_string(),
+            playbooks: vec![],
+            host_targets: vec![],
+            hosts: vec![],
+            namespace: Some("conductor".to_string()),
+            service_name: Some("conductor".to_string()),
+            deployment_environment: Some(DeliveryStage::Integration),
+            // No readiness endpoint: a protected live rollout is blocked.
+            internal_url: None,
+            public_url: None,
+            repo_path: Some("/srv/fixture/conductor".to_string()),
+            repo_url: None,
+            repo_branch: None,
+            health: crate::models::ServiceHealth::Healthy,
+            capabilities: vec![],
+            dependencies: vec![],
+            storage_paths: vec![],
+            raw_defaults: json!({}),
+            probe: json!({}),
+            discovered_at: now_utc(),
+            updated_at: now_utc(),
+        };
+        repository
+            .replace_service_snapshots(&[service_snapshot])
+            .await
+            .expect("services");
+        repository
+            .replace_repository_snapshots(&[RepositorySnapshot {
+                repo_key: "neuralmimicry/conductor".to_string(),
+                name: "conductor".to_string(),
+                owner: Some("neuralmimicry".to_string()),
+                repo_url: Some("https://github.com/neuralmimicry/conductor".to_string()),
+                local_path: Some("/srv/fixture/conductor".to_string()),
+                default_branch: Some("main".to_string()),
+                current_branch: None,
+                language: Some("Rust".to_string()),
+                frameworks: vec![],
+                build_systems: vec!["cargo".to_string()],
+                package_managers: vec![],
+                runtime_type: Some("service".to_string()),
+                deployment_type: Some("kubernetes".to_string()),
+                purpose: None,
+                criticality: "critical".to_string(),
+                visibility: Some("public".to_string()),
+                archived: false,
+                linked_services: vec!["conductor".to_string()],
+                dependencies: vec![],
+                capabilities: vec![],
+                inventory_sources: vec!["github_api".to_string()],
+                metadata: json!({}),
+                discovered_at: now_utc(),
+                updated_at: now_utc(),
+            }])
+            .await
+            .expect("repositories");
+
+        let item = WorkItem::from_new(NewWorkItem {
+            dedupe_key: Some("conductor:integration-rollout".to_string()),
+            title: "Roll Conductor out to integration".to_string(),
+            summary: "Promote the validated change.".to_string(),
+            target_service: Some("conductor".to_string()),
+            delivery_stage: Some(DeliveryStage::Integration),
+            validated_stages: vec![DeliveryStage::Development, DeliveryStage::Testing],
+            rollout_strategy: Some(RolloutStrategy::Direct),
+            status: Some(WorkStatus::Planned),
+            priority: Some(90),
+            progress_pct: Some(0),
+            admin_override: false,
+            execution_approved: false,
+            verification_required: Some(true),
+            tags: vec!["conductor".to_string()],
+            plan: json!({"action": "promote"}),
+            depends_on: vec![],
+            source: Some("planner".to_string()),
+            scheduled_for: None,
+        });
+        repository.upsert_work_item(&item).await.expect("work item");
+
+        let repositories = repository
+            .list_repository_snapshots()
+            .await
+            .expect("repositories");
+        let services = repository.list_service_snapshots().await.expect("services");
+        assert!(matches!(
+            evaluate_work_item_with_repositories(&config, &item, services.first(), &repositories)
+                .verdict,
+            crate::models::PolicyVerdict::Blocked
+        ));
+
+        let http = build_http_client(2).expect("http client");
+        let service = ConductorService::new(config, repository.clone(), http);
+        let approved = service
+            .run_ai_approval_cycle()
+            .await
+            .expect("approval cycle");
+        assert_eq!(approved, 0);
+
+        let unchanged = repository
+            .get_work_item(item.id)
+            .await
+            .expect("fetch")
+            .expect("item");
+        assert!(!unchanged.execution_approved);
+        assert_eq!(unchanged.approval_metadata, json!({}));
 
         gail_handle.abort();
     }
