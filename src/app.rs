@@ -190,8 +190,16 @@ async fn create_challenge(
     Json(request): Json<crate::challenges::NewChallenge>,
 ) -> ApiResult<(StatusCode, Json<crate::challenges::Challenge>)> {
     use crate::challenges::ChallengeInsert;
-    let caller = service.authorize(&headers, AccessLevel::Use).await?;
+    let caller = service.authorize_ledger(&headers, AccessLevel::Use).await?;
     request.validate().map_err(ApiError::bad_request)?;
+    // Conductor's own decisions are recorded internally; nobody may post
+    // under their names through the API, so they cannot be imitated to
+    // steer the fits.  The recorder is always the authenticated caller.
+    if crate::challenges::is_reserved_challenger(&request.challenger_id) {
+        return Err(ApiError::forbidden(
+            "challenger ids \"conductor\" and \"conductor.*\" are reserved for Conductor's own decisions",
+        ));
+    }
     let challenge = request.into_challenge(&ledger_principal(&caller));
     match service.repository.insert_challenge(&challenge).await? {
         ChallengeInsert::Inserted(stored) => Ok((StatusCode::CREATED, Json(stored))),
@@ -207,7 +215,9 @@ async fn list_challenges(
     headers: HeaderMap,
     Query(filter): Query<crate::challenges::ChallengeFilter>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers).await?;
+    service
+        .authorize_ledger(&headers, AccessLevel::Observe)
+        .await?;
     let challenges = service.repository.list_challenges(&filter).await?;
     Ok(Json(json!({"challenges": challenges})))
 }
@@ -217,7 +227,9 @@ async fn get_challenge(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<crate::challenges::Challenge>> {
-    service.authorize_read(&headers).await?;
+    service
+        .authorize_ledger(&headers, AccessLevel::Observe)
+        .await?;
     service
         .repository
         .get_challenge(id)
@@ -236,6 +248,9 @@ async fn record_challenge_outcome(
     Json(update): Json<crate::challenges::OutcomeUpdate>,
 ) -> ApiResult<Json<crate::challenges::Challenge>> {
     use crate::challenges::OutcomeWrite;
+    // Outcomes steer the scores and the fitted thresholds, so a
+    // ledger-only identity (which may only record challenges) cannot write
+    // them: this route uses the general check, which refuses those.
     let caller = if update.overwrite {
         service.authorize_admin(&headers).await?
     } else {
@@ -268,7 +283,9 @@ async fn challenge_scores(
     headers: HeaderMap,
     Query(query): Query<ChallengeScoresQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers).await?;
+    service
+        .authorize_ledger(&headers, AccessLevel::Observe)
+        .await?;
     let challenges = service
         .repository
         .list_challenges(&crate::challenges::ChallengeFilter {
@@ -299,7 +316,9 @@ async fn challenge_analysis(
     State(service): State<ConductorService>,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
-    service.authorize_read(&headers).await?;
+    service
+        .authorize_ledger(&headers, AccessLevel::Observe)
+        .await?;
     Ok(Json(
         crate::challenge_analysis::analysis_view(service.repository.as_ref()).await?,
     ))
@@ -314,8 +333,12 @@ async fn run_challenge_analysis(
 ) -> ApiResult<Json<crate::challenge_analysis::AnalysisReport>> {
     service.authorize_admin(&headers).await?;
     Ok(Json(
-        crate::challenge_analysis::run_challenge_analysis(service.repository.as_ref(), true)
-            .await?,
+        crate::challenge_analysis::run_challenge_analysis(
+            service.repository.as_ref(),
+            true,
+            &service.config.planning.challenge_analysis_included_sources,
+        )
+        .await?,
     ))
 }
 
@@ -4839,6 +4862,116 @@ mod tests {
             build_http_client(2).expect("client"),
         );
         (build_router(service), repository, calls)
+    }
+
+    /// An identity listed in `challenge_ledger_only_principals` reaches the
+    /// challenge routes at its Customers level and is refused everywhere
+    /// else; other identities with the same level are unaffected.
+    #[tokio::test]
+    async fn ledger_only_identity_reaches_only_the_challenge_routes() {
+        let (session_url, _calls) = mock_customers().await;
+        let mut config = intake_config(Some("secret"));
+        config.security.customers_session_url = Some(session_url);
+        // tok-use resolves to this service account with conductor:use.
+        config.security.challenge_ledger_only_principals =
+            vec![" svc-conductor-agent ".to_string()];
+        config.normalize().expect("config");
+        let app = build_router(ConductorService::new(
+            config,
+            Arc::new(MemoryRepository::new()),
+            build_http_client(2).expect("client"),
+        ));
+        let body = json!({
+            "id": Uuid::new_v4(),
+            "subject_kind": "refiner_job",
+            "subject_ref": "job-7",
+            "challenger_id": "refiner-r2-test-writer",
+            "claim": "the produced change is pinned by its tests",
+            "verdict": "upheld",
+        });
+        let (status, created) = send_json(
+            &app,
+            "POST",
+            "/api/v1/challenges",
+            Some("tok-use"),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        // The recorder is the authenticated identity, whatever the body says.
+        assert_eq!(created["recorded_by"], "customers:svc-conductor-agent");
+        let id = created["id"].as_str().expect("id").to_string();
+        // Outcomes steer the fits: a ledger-only identity cannot write them,
+        // write-once or overwrite.
+        for overwrite in [false, true] {
+            let (status, payload) = send_json(
+                &app,
+                "PATCH",
+                &format!("/api/v1/challenges/{id}/outcome"),
+                Some("tok-use"),
+                Some(json!({
+                    "outcome": "good",
+                    "outcome_source": "refiner",
+                    "overwrite": overwrite,
+                })),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "overwrite={overwrite}: {payload}"
+            );
+        }
+        // Nobody may post under Conductor's own challenger names, not even
+        // the admin token.
+        for (token, challenger) in [
+            ("tok-use", "conductor.approval.automatic"),
+            ("secret", "conductor.policy_gate"),
+            ("secret", "Conductor"),
+        ] {
+            let mut reserved = body.clone();
+            reserved["id"] = json!(Uuid::new_v4());
+            reserved["challenger_id"] = json!(challenger);
+            let (status, payload) = send_json(
+                &app,
+                "POST",
+                "/api/v1/challenges",
+                Some(token),
+                Some(reserved),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{token} {challenger}: {payload}"
+            );
+        }
+        for uri in [
+            "/api/v1/challenges",
+            "/api/v1/challenges/scores",
+            "/api/v1/challenges/analysis",
+        ] {
+            let (status, _) = send_json(&app, "GET", uri, Some("tok-use"), None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+        }
+        for (method, uri, body) in [
+            ("GET", "/api/v1/work-items", None),
+            ("GET", "/api/v1/findings", None),
+            ("GET", "/api/v1/services", None),
+            (
+                "POST",
+                "/api/v1/work-items",
+                Some(held_body("agent:ledger-only")),
+            ),
+            ("POST", "/api/v1/challenges/analysis", None),
+        ] {
+            let (status, payload) = send_json(&app, method, uri, Some("tok-use"), body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {payload}");
+        }
+        // Another service account at the same level keeps its usual reach.
+        let (status, _) =
+            send_json(&app, "GET", "/api/v1/work-items", Some("tok-use-2"), None).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     fn held_body(key: &str) -> serde_json::Value {

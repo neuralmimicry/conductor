@@ -64,6 +64,16 @@ pub const CONDUCTOR_OUTCOME_SOURCE: &str = "conductor.execution_outcome";
 /// item is worth it".
 pub const APPROVAL_CHALLENGER: &str = "conductor.approval";
 
+/// `recorded_by` of the challenges Conductor records itself.  API callers
+/// are recorded as their authenticated identity, never as this.
+pub const CONDUCTOR_RECORDER: &str = "conductor";
+
+/// Challenger ids reserved for Conductor's own decisions.
+pub fn is_reserved_challenger(challenger_id: &str) -> bool {
+    let id = challenger_id.trim().to_ascii_lowercase();
+    id == "conductor" || id.starts_with("conductor.")
+}
+
 /// The approval rule's threshold `t* = C_FA / (C_FA + V * C_FR)` until the
 /// daily analysis fits its terms: equal costs and V = 1.
 pub const BOOTSTRAP_THRESHOLD: f64 = 0.5;
@@ -704,7 +714,7 @@ pub async fn record_approval(
         return Ok(());
     }
     repository
-        .insert_challenge(&challenge.into_challenge("conductor"))
+        .insert_challenge(&challenge.into_challenge(CONDUCTOR_RECORDER))
         .await?;
     Ok(())
 }
@@ -746,7 +756,7 @@ pub async fn record_policy_gate(
         return Ok(());
     }
     repository
-        .insert_challenge(&challenge.into_challenge("conductor"))
+        .insert_challenge(&challenge.into_challenge(CONDUCTOR_RECORDER))
         .await?;
     Ok(())
 }
@@ -842,7 +852,7 @@ pub async fn fill_conductor_outcomes(repository: &dyn ConductorRepository) -> Re
         };
         if matches!(
             repository
-                .record_challenge_outcome(challenge.id, &update, "conductor")
+                .record_challenge_outcome(challenge.id, &update, CONDUCTOR_RECORDER)
                 .await?,
             OutcomeWrite::Written(_)
         ) {

@@ -178,6 +178,17 @@ impl ConductorService {
         self.authorize_with_token(headers, None, required).await
     }
 
+    /// For the challenge-ledger routes only: also admits the identities in
+    /// `security.challenge_ledger_only_principals`, which every other route
+    /// refuses.
+    pub async fn authorize_ledger(
+        &self,
+        headers: &HeaderMap,
+        required: AccessLevel,
+    ) -> Result<Caller, ApiError> {
+        self.authorize_scoped(headers, None, required, true).await
+    }
+
     /// Authenticates the caller and checks it holds `required`; see
     /// `crate::auth` for the order of the checks.
     pub async fn authorize_with_token(
@@ -185,6 +196,17 @@ impl ConductorService {
         headers: &HeaderMap,
         token_override: Option<&str>,
         required: AccessLevel,
+    ) -> Result<Caller, ApiError> {
+        self.authorize_scoped(headers, token_override, required, false)
+            .await
+    }
+
+    async fn authorize_scoped(
+        &self,
+        headers: &HeaderMap,
+        token_override: Option<&str>,
+        required: AccessLevel,
+        ledger_route: bool,
     ) -> Result<Caller, ApiError> {
         if required == AccessLevel::Observe && self.config.security.allow_dashboard_without_token {
             return Ok(Caller::OpenRead);
@@ -219,6 +241,19 @@ impl ConductorService {
             return Err(ApiError::unauthorized());
         };
         match customers.resolve(&self.http, token).await {
+            Ok(Some(principal))
+                if !ledger_route
+                    && self
+                        .config
+                        .security
+                        .challenge_ledger_only_principals
+                        .iter()
+                        .any(|allowed| *allowed == principal.user) =>
+            {
+                Err(ApiError::forbidden(
+                    "this identity may use only the challenge ledger (/api/v1/challenges)",
+                ))
+            }
             Ok(Some(principal)) => match principal.level {
                 Some(level) if level >= required => Ok(Caller::Customers(principal)),
                 _ => Err(crate::auth::insufficient_scope(
@@ -2747,9 +2782,12 @@ impl ConductorService {
         if !due {
             return Ok(());
         }
-        let report =
-            crate::challenge_analysis::run_challenge_analysis(self.repository.as_ref(), false)
-                .await?;
+        let report = crate::challenge_analysis::run_challenge_analysis(
+            self.repository.as_ref(),
+            false,
+            &self.config.planning.challenge_analysis_included_sources,
+        )
+        .await?;
         if report.refitted {
             tracing::info!(
                 threshold = report.threshold,

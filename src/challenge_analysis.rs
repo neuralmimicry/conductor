@@ -271,10 +271,32 @@ pub fn outcome_fingerprint(challenges: &[crate::challenges::Challenge]) -> Strin
     format!("{:x}", hasher.finalize())
 }
 
+/// The challenges the decision-parameter fits may use: Conductor's own, and
+/// those of recorders listed in `included_sources`.  Anything else posted to
+/// the ledger is scored per challenger but cannot move t* or V, however many
+/// records it posts.
+pub fn decision_challenges(
+    challenges: &[crate::challenges::Challenge],
+    included_sources: &[String],
+) -> Vec<crate::challenges::Challenge> {
+    challenges
+        .iter()
+        .filter(|challenge| {
+            challenge.recorded_by == crate::challenges::CONDUCTOR_RECORDER
+                || included_sources
+                    .iter()
+                    .any(|source| *source == challenge.recorded_by)
+        })
+        .cloned()
+        .collect()
+}
+
 /// Run the analysis.  `force` refits even when no outcome has changed.
+/// `included_sources` is `planning.challenge_analysis_included_sources`.
 pub async fn run_challenge_analysis(
     repository: &dyn ConductorRepository,
     force: bool,
+    included_sources: &[String],
 ) -> Result<AnalysisReport> {
     let now = now_utc();
     let previous_fits = repository
@@ -473,7 +495,7 @@ pub async fn run_challenge_analysis(
         .filter(|fit| fit.source == FitSource::Fit)
         .is_some_and(|fit| {
             realised_value_fell(
-                &challenges,
+                &decision_challenges(&challenges, included_sources),
                 fit.fitted_at,
                 value_fit.estimate,
                 cost_fit.estimate,
@@ -718,7 +740,7 @@ mod tests {
         outcome_challenge(&repository, Verdict::Upheld, Outcome::Bad).await;
         outcome_challenge(&repository, Verdict::Upheld, Outcome::Good).await;
 
-        let report = run_challenge_analysis(&repository, false)
+        let report = run_challenge_analysis(&repository, false, &[])
             .await
             .expect("analysis");
         assert!(report.refitted);
@@ -740,14 +762,14 @@ mod tests {
         assert_eq!(report.scores.len(), 1);
         assert_eq!(report.rights_changes.len(), 1, "first rights are recorded");
 
-        let again = run_challenge_analysis(&repository, false)
+        let again = run_challenge_analysis(&repository, false, &[])
             .await
             .expect("analysis");
         assert!(!again.refitted, "{}", again.reason);
 
         // A new outcome triggers a refit; rights unchanged, so no event.
         outcome_challenge(&repository, Verdict::Upheld, Outcome::Good).await;
-        let third = run_challenge_analysis(&repository, false)
+        let third = run_challenge_analysis(&repository, false, &[])
             .await
             .expect("analysis");
         assert!(third.refitted);
@@ -759,6 +781,56 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert!(history[1].applied, "the first run applies the bootstrap");
         assert!(!history[0].applied, "a bootstrap value term never moves t*");
+    }
+
+    /// Approval-shaped records from an external poster cannot move the
+    /// revert decision, however many there are, unless their recorder is
+    /// listed in config.
+    #[test]
+    fn external_records_cannot_skew_the_fits_by_volume() {
+        let at = now_utc();
+        let make = |offset_hours: i64, outcome: Outcome, recorder: &str| {
+            let mut challenge = NewChallenge {
+                id: None,
+                subject_kind: "work_item".to_string(),
+                subject_ref: Uuid::new_v4().to_string(),
+                challenger_id: "conductor.approval.automatic".to_string(),
+                challenger_version: String::new(),
+                claim: "executing is worth it".to_string(),
+                verdict: Verdict::Upheld,
+                evidence: json!({}),
+                cost: json!({}),
+                created_at: Some(at + chrono::Duration::hours(offset_hours)),
+            }
+            .into_challenge(recorder);
+            challenge.outcome = Some(outcome);
+            challenge
+        };
+        // Conductor's own decisions: the same mix before and after.
+        let mut challenges = (1..=20)
+            .flat_map(|hour| {
+                let outcome = if hour % 2 == 0 {
+                    Outcome::Good
+                } else {
+                    Outcome::Bad
+                };
+                [
+                    make(-hour, outcome, "conductor"),
+                    make(hour, outcome, "conductor"),
+                ]
+            })
+            .collect::<Vec<_>>();
+        // A flood of bad outcomes after the change, from an API poster.
+        challenges.extend((1..=500).map(|i| make(i % 20 + 1, Outcome::Bad, "customers:svc_x")));
+        assert!(
+            realised_value_fell(&challenges, at, 1.0, 1.0),
+            "unfiltered, the flood would revert"
+        );
+        let own = decision_challenges(&challenges, &[]);
+        assert_eq!(own.len(), 40);
+        assert!(!realised_value_fell(&own, at, 1.0, 1.0));
+        let listed = decision_challenges(&challenges, &["customers:svc_x".to_string()]);
+        assert_eq!(listed.len(), 540);
     }
 
     #[test]
