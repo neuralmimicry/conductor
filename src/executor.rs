@@ -894,6 +894,45 @@ async fn dispatch_claimed_work_item_inner(
         }
     }
 
+    // Never send Refiner work it cannot deliver. Without a repository the
+    // job used to fail, or to create a task-named starter repository, after
+    // spending a planning call; the item needs a live operation instead.
+    if delivery_repository_url(config, item, target_service, &repositories).is_none() {
+        let message = format!(
+            "no repository context for {}: this work needs a live operation or evidence, not a repository change",
+            item.target_service
+                .as_deref()
+                .unwrap_or("an item without a target service")
+        );
+        execution.error = Some(message.clone());
+        execution.mark_status(ExecutionStatus::Blocked);
+        item.status = WorkStatus::OnHold;
+        if !item.tags.iter().any(|tag| tag == NEEDS_OPERATION_TAG) {
+            item.tags.push(NEEDS_OPERATION_TAG.to_string());
+        }
+        item.notes.push(format!(
+            "{} {}",
+            crate::models::now_utc().to_rfc3339(),
+            message
+        ));
+        repository.upsert_work_execution(&execution).await?;
+        repository.save_work_item(item).await?;
+        emit_execution_event(
+            event_callback,
+            "execution.needs_operation",
+            message.clone(),
+            Some(item),
+            Some(&execution),
+            Some("blocked"),
+            json!({"reason": "no_repository_context"}),
+        );
+        let _ = repository
+            .release_work_item_claim(item.id, claim_token)
+            .await;
+        item.clear_claim();
+        return Ok(execution);
+    }
+
     item.status = WorkStatus::InOperation;
     item.progress_pct = 5;
     if item.started_at.is_none() {
@@ -2452,6 +2491,31 @@ fn validate_refiner_plan_response(response: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The repository a dispatched job would change, resolved exactly as
+/// [`build_job_payload`] resolves it for the job.
+///
+/// `None` means the work has no repository context. Refiner cannot deliver
+/// it: without a repository it used to create a starter repository named
+/// after the task. Such work needs a live operation or evidence instead.
+pub(crate) fn delivery_repository_url(
+    config: &ConductorConfig,
+    item: &WorkItem,
+    service: Option<&ServiceSnapshot>,
+    repositories: &[RepositorySnapshot],
+) -> Option<String> {
+    build_job_payload(config, item, service, repositories, &json!({}))
+        .ok()?
+        .get("repo_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(ToString::to_string)
+}
+
+/// Tag carried by work that has no repository context, so it is held for a
+/// live operation instead of being sent to Refiner.
+pub(crate) const NEEDS_OPERATION_TAG: &str = "needs-operation";
+
 fn build_job_payload(
     config: &ConductorConfig,
     work_item: &WorkItem,
@@ -3028,7 +3092,7 @@ fn rollout_repository_context(
         .and_then(|item| item.target_service.as_deref())
         .or_else(|| service.map(|service| service.service_key.as_str()));
     let infrastructure_repository = if planned_reference.is_none() && !service_repository_has_url {
-        infrastructure_service_repository(target_service, repositories)
+        infrastructure_service_repository(target_service, service, repositories)
     } else {
         None
     };
@@ -3081,15 +3145,33 @@ fn rollout_repository_context(
     Some((repo_url, branches))
 }
 
+/// The deployment-automation repository, for a platform service that has
+/// no repository of its own: its change lives in the estate's Ansible tree.
+///
+/// Platform services are recognised by the kind discovery gives them
+/// (database, storage, observability, infrastructure), not by a fixed list
+/// of names. A tenant service without a discovered repository is not mapped:
+/// its code may live in a repository discovery has not linked, and a change
+/// made to the automation repository instead would be the wrong change.
 fn infrastructure_service_repository<'a>(
     target_service: Option<&str>,
+    service: Option<&ServiceSnapshot>,
     repositories: &'a [RepositorySnapshot],
 ) -> Option<&'a RepositorySnapshot> {
     let target_service = target_service?.trim().to_ascii_lowercase();
-    if !matches!(
-        target_service.as_str(),
-        "grafana" | "node" | "postgres" | "prometheus" | "shared-storage"
-    ) {
+    let platform_kind = service.is_some_and(|service| {
+        service.service_key.eq_ignore_ascii_case(&target_service)
+            && matches!(
+                service.kind.trim().to_ascii_lowercase().as_str(),
+                "database" | "storage" | "observability" | "infrastructure"
+            )
+    });
+    if !platform_kind
+        && !matches!(
+            target_service.as_str(),
+            "grafana" | "node" | "postgres" | "prometheus" | "shared-storage"
+        )
+    {
         return None;
     }
 
@@ -5312,6 +5394,128 @@ mod tests {
         );
     }
 
+    fn automation_repository() -> RepositorySnapshot {
+        RepositorySnapshot {
+            repo_key: "swarmhpc".to_string(),
+            name: "swarmhpc".to_string(),
+            owner: Some("neuralmimicry".to_string()),
+            repo_url: Some("https://github.com/neuralmimicry/swarmhpc".to_string()),
+            local_path: Some("/srv/fixture/swarmhpc".to_string()),
+            default_branch: Some("main".to_string()),
+            current_branch: None,
+            language: None,
+            frameworks: vec![],
+            build_systems: vec![],
+            package_managers: vec![],
+            runtime_type: None,
+            deployment_type: Some("ansible".to_string()),
+            purpose: None,
+            criticality: "critical".to_string(),
+            visibility: Some("private".to_string()),
+            archived: false,
+            linked_services: vec![],
+            dependencies: vec![],
+            capabilities: vec![],
+            inventory_sources: vec![],
+            metadata: json!({}),
+            discovered_at: crate::models::now_utc(),
+            updated_at: crate::models::now_utc(),
+        }
+    }
+
+    fn unrepositoried_item(target: &str) -> WorkItem {
+        WorkItem::from_new(NewWorkItem {
+            dedupe_key: Some(format!("stabilize:{target}")),
+            title: format!("Stabilize {target}"),
+            summary: "Restore health".to_string(),
+            target_service: Some(target.to_string()),
+            delivery_stage: Some(DeliveryStage::Development),
+            validated_stages: vec![],
+            rollout_strategy: None,
+            status: Some(WorkStatus::Scheduled),
+            priority: Some(90),
+            progress_pct: Some(0),
+            admin_override: false,
+            execution_approved: true,
+            verification_required: Some(true),
+            tags: vec![],
+            plan: json!({"action": "stabilize_service"}),
+            depends_on: vec![],
+            source: Some("planner".to_string()),
+            scheduled_for: None,
+        })
+    }
+
+    /// A platform service with no repository of its own is changed in the
+    /// deployment-automation repository; a tenant service without a
+    /// discovered repository is not guessed into it.
+    #[test]
+    fn platform_services_without_a_repository_map_to_the_automation_repository() {
+        let config = ConductorConfig::default();
+        let repositories = vec![automation_repository()];
+        let mut service = sample_service();
+        service.repo_path = None;
+        service.repo_url = None;
+        service.repo_branch = None;
+
+        service.service_key = "pxe-control".to_string();
+        service.kind = "infrastructure".to_string();
+        let item = unrepositoried_item("pxe-control");
+        assert_eq!(
+            delivery_repository_url(&config, &item, Some(&service), &repositories).as_deref(),
+            Some("https://github.com/neuralmimicry/swarmhpc")
+        );
+
+        service.service_key = "aria".to_string();
+        service.kind = "tenant_service".to_string();
+        let item = unrepositoried_item("aria");
+        assert_eq!(
+            delivery_repository_url(&config, &item, Some(&service), &repositories),
+            None
+        );
+    }
+
+    /// Work without a repository is held for a live operation before any
+    /// Refiner call, instead of failing or creating a starter repository.
+    #[tokio::test]
+    async fn execution_cycle_holds_work_without_a_repository_for_an_operation() {
+        let config = ConductorConfig::default();
+        let repository = Arc::new(MemoryRepository::new());
+        let mut service = sample_service();
+        service.service_key = "aria".to_string();
+        service.repo_path = None;
+        service.repo_url = None;
+        service.repo_branch = None;
+        repository
+            .replace_service_snapshots(&[service])
+            .await
+            .expect("services");
+        let item = unrepositoried_item("aria");
+        repository.upsert_work_item(&item).await.expect("item");
+
+        let executed = run_execution_cycle(repository.as_ref(), &config, None)
+            .await
+            .expect("execution cycle");
+
+        assert_eq!(executed.len(), 1);
+        assert_eq!(executed[0].status, ExecutionStatus::Blocked);
+        assert!(
+            executed[0]
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("no repository context for aria")),
+            "{:?}",
+            executed[0].error
+        );
+        let held = repository
+            .get_work_item(item.id)
+            .await
+            .expect("fetch")
+            .expect("item");
+        assert_eq!(held.status, WorkStatus::OnHold);
+        assert!(held.tags.iter().any(|tag| tag == NEEDS_OPERATION_TAG));
+    }
+
     #[tokio::test]
     async fn execution_cycle_skips_items_with_unsatisfied_dependencies() {
         let config = ConductorConfig::default();
@@ -5400,7 +5604,7 @@ mod tests {
             execution_approved: true,
             verification_required: Some(true),
             tags: vec![],
-            plan: json!({"action": "stabilize_release_gate"}),
+            plan: json!({"action": "stabilize_release_gate", "repository": "neuralmimicry/conductor"}),
             depends_on: vec![],
             source: None,
             scheduled_for: None,
@@ -5522,7 +5726,7 @@ mod tests {
             execution_approved: true,
             verification_required: Some(true),
             tags: vec![],
-            plan: json!({"action": "stabilize_release_gate"}),
+            plan: json!({"action": "stabilize_release_gate", "repository": "neuralmimicry/conductor"}),
             depends_on: vec![],
             source: None,
             scheduled_for: None,

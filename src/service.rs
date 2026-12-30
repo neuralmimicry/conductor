@@ -4632,6 +4632,45 @@ impl ConductorService {
             if matches!(policy.verdict, crate::models::PolicyVerdict::Blocked) {
                 continue;
             }
+            // Work with no repository context cannot be delivered by Refiner
+            // and the executor refuses it, so scheduling it would only loop.
+            // Hold it once, visibly, for a live operation.
+            if !item.delivery_stage.is_release_gate()
+                && crate::executor::delivery_repository_url(
+                    &self.config,
+                    &item,
+                    target_service,
+                    &repositories,
+                )
+                .is_none()
+            {
+                if !item
+                    .tags
+                    .iter()
+                    .any(|tag| tag == crate::executor::NEEDS_OPERATION_TAG)
+                {
+                    item.tags
+                        .push(crate::executor::NEEDS_OPERATION_TAG.to_string());
+                    item.status = WorkStatus::OnHold;
+                    let message = format!(
+                        "held for a live operation: no repository context for {}",
+                        item.target_service
+                            .as_deref()
+                            .unwrap_or("an item without a target service")
+                    );
+                    item.notes
+                        .push(format!("{} {message}", now_utc().to_rfc3339()));
+                    self.repository.save_work_item(&mut item).await?;
+                    let mut event = ConductorEvent::new(
+                        "work_item.needs_operation",
+                        message,
+                        json!({"reason": "no_repository_context", "target_service": item.target_service}),
+                    );
+                    event.work_item_id = Some(item.id);
+                    self.publish_event(event);
+                }
+                continue;
+            }
             // The executor performs a fresh readiness probe before it calls
             // Refiner.  Avoid claiming the sole execution slot for a
             // protected target that discovery already knows is degraded: the
@@ -4653,6 +4692,9 @@ impl ConductorService {
             }
 
             let scheduled_at = now_utc();
+            // Discovery has since linked a repository: the hold is over.
+            item.tags
+                .retain(|tag| tag != crate::executor::NEEDS_OPERATION_TAG);
             item.status = WorkStatus::Scheduled;
             if item.scheduled_for.is_none() {
                 item.scheduled_for = Some(scheduled_at);
@@ -9992,7 +10034,7 @@ mod tests {
             internal_url: Some(gail_base_url.clone()),
             public_url: None,
             repo_path: Some("/tmp/gail".to_string()),
-            repo_url: None,
+            repo_url: Some("https://github.com/neuralmimicry/gail".to_string()),
             repo_branch: None,
             health: crate::models::ServiceHealth::Healthy,
             capabilities: vec!["crypto_trading".to_string()],
@@ -10207,7 +10249,7 @@ mod tests {
                     .display()
                     .to_string(),
             ),
-            repo_url: None,
+            repo_url: Some("https://github.com/neuralmimicry/gail".to_string()),
             repo_branch: None,
             health: crate::models::ServiceHealth::Healthy,
             capabilities: vec!["self_governance".to_string()],
@@ -10400,7 +10442,7 @@ mod tests {
                 internal_url: None,
                 public_url: None,
                 repo_path: None,
-                repo_url: None,
+                repo_url: Some("https://github.com/neuralmimicry/octobot".to_string()),
                 repo_branch: None,
                 health: crate::models::ServiceHealth::Healthy,
                 capabilities: vec![],
