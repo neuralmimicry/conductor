@@ -6233,6 +6233,66 @@ mod tests {
         ));
     }
 
+    /// A degraded plan is retried after the backoff delay, never before:
+    /// the work item is scheduled at now + delay and the execution's policy
+    /// records the same retry time.
+    #[tokio::test]
+    async fn degraded_plan_is_retried_after_the_backoff() {
+        let repository = MemoryRepository::new();
+        let mut item = WorkItem::from_new(NewWorkItem {
+            title: "Bound work-item notes".to_string(),
+            summary: "Keep the newest notes".to_string(),
+            target_service: Some("conductor".to_string()),
+            dedupe_key: None,
+            delivery_stage: None,
+            validated_stages: vec![],
+            rollout_strategy: None,
+            status: None,
+            priority: None,
+            progress_pct: None,
+            admin_override: false,
+            execution_approved: true,
+            verification_required: None,
+            tags: vec![],
+            plan: json!({"repository": "neuralmimicry/conductor"}),
+            depends_on: vec![],
+            source: None,
+            scheduled_for: None,
+        });
+        repository.upsert_work_item(&item).await.expect("item");
+        let mut execution = WorkExecution::new(
+            item.id,
+            item.target_service.clone(),
+            DeliveryStage::Development,
+            RolloutStrategy::Direct,
+        );
+        let delay = ChronoDuration::seconds(degraded_plan_retry_delay_seconds(0));
+        let before = crate::models::now_utc();
+        defer_degraded_plan(
+            &repository,
+            &mut item,
+            &mut execution,
+            None,
+            &json!({"summary": "fallback", "degraded": true}),
+        )
+        .await
+        .expect("deferred");
+        let after = crate::models::now_utc();
+
+        let scheduled = item.scheduled_for.expect("scheduled");
+        assert!(
+            scheduled >= before + delay && scheduled <= after + delay,
+            "retry at {scheduled}, expected {} .. {}",
+            before + delay,
+            after + delay
+        );
+        assert_eq!(item.status, WorkStatus::Scheduled);
+        assert_eq!(execution.status, ExecutionStatus::Blocked);
+        let retry_at: chrono::DateTime<chrono::Utc> =
+            serde_json::from_value(execution.policy["retry_at"].clone()).expect("retry_at");
+        assert_eq!(retry_at, scheduled);
+    }
+
     #[test]
     fn degraded_plan_retries_back_off_to_a_bound() {
         assert_eq!(degraded_plan_retry_delay_seconds(0), 30 * 60);
