@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
+    integrations::unexpectedly_read_only,
     models::{
         FindingEvidence, FindingProvenance, FindingRecord, FindingSeverity, FindingStatus,
         RepositorySnapshot, ServiceSnapshot, ServiceTrendSummary, now_utc, unique_strings,
@@ -1016,10 +1017,7 @@ pub fn detect_findings(
                 .unwrap_or_else(|| json!({}));
             let usage_ratio = extract_f64(&filesystem, "usage_ratio").unwrap_or(0.0);
             let inode_usage_ratio = extract_f64(&filesystem, "inode_usage_ratio").unwrap_or(0.0);
-            let read_only = filesystem
-                .get("read_only")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let read_only = unexpectedly_read_only(&filesystem);
             let missing_subdirectories = metrics
                 .get("missing_subdirectories")
                 .and_then(Value::as_array)
@@ -2346,6 +2344,38 @@ mod tests {
             item.finding.finding_key == "prometheus_target_health:tracey"
                 && item.recommendation.dedupe_key == "prometheus:coverage:tracey"
         }));
+    }
+
+    /// Conductor's own mount can be read-only by design, so only a mount that
+    /// should be writable is a finding.
+    #[test]
+    fn a_read_only_mount_is_a_finding_only_when_it_should_be_writable() {
+        let severity = |read_only_expected: Value| {
+            let mut storage = base_service("shared-storage");
+            storage.kind = "storage".to_string();
+            storage.probe = json!({
+                "metrics": {
+                    "filesystem": {
+                        "usage_ratio": 0.5,
+                        "inode_usage_ratio": 0.1,
+                        "read_only": true,
+                        "read_only_expected": read_only_expected
+                    }
+                }
+            });
+            detect_findings(&[storage], &[], &[], None, &[])
+                .into_iter()
+                .find(|item| item.finding.finding_key == "shared_storage_pressure")
+                .map(|item| item.finding.severity)
+        };
+
+        assert!(severity(json!(true)).is_none());
+        assert!(matches!(
+            severity(json!(false)),
+            Some(FindingSeverity::High)
+        ));
+        // Probes stored by an older version do not have the field.
+        assert!(matches!(severity(Value::Null), Some(FindingSeverity::High)));
     }
 
     #[test]
