@@ -9,9 +9,9 @@ use crate::{
     improvement_catalog::{ImprovementGap, KNOWN_GAPS},
     integrations::gail_plan_summary,
     models::{
-        DeliveryStage, ExecutionStatus, FindingSeverity, ImprovementCycle, NewWorkItem,
-        RepositorySnapshot, RolloutStrategy, RunStatus, ServiceSnapshot, ServiceTrendSummary,
-        WorkItem, WorkStatus, now_utc,
+        DeliveryStage, FindingSeverity, ImprovementCycle, NewWorkItem, RepositorySnapshot,
+        RolloutStrategy, RunStatus, ServiceSnapshot, ServiceTrendSummary, WorkItem, WorkStatus,
+        now_utc,
     },
     repository::ConductorRepository,
     trends::summarize_trends,
@@ -87,7 +87,10 @@ pub async fn run_planning_cycle(
                 queued_recommendations += 1;
             }
         }
+        requeue_failures_caused_elsewhere(repository, &config.planning).await?;
     }
+    let queue = summarize_queue(repository, &recommendations, &config.planning).await?;
+    record_queue_transition(repository, &queue).await?;
 
     let topology_summary = build_planner_context(
         &services,
@@ -695,11 +698,16 @@ async fn upsert_recommendation(
         changed = true;
     } else if updated.status == WorkStatus::Failure {
         match failed_item_retry_decision(repository, &updated, planning).await? {
-            RetryDecision::Allowed => {
-                reopen_failed_item(&mut updated);
+            RetryDecision::Allowed { keep_approval } => {
+                reopen_failed_item(&mut updated, keep_approval);
                 updated.notes.push(format!(
-                    "{} planner queued a bounded retry for the still-active recommendation",
-                    now_utc().to_rfc3339()
+                    "{} planner queued a bounded retry for the still-active recommendation{}",
+                    now_utc().to_rfc3339(),
+                    if keep_approval {
+                        "; its failures were not caused by the work, so the approval stands"
+                    } else {
+                        ""
+                    }
                 ));
                 changed = true;
             }
@@ -781,8 +789,10 @@ async fn apply_recommendation_scope_change(
 
     if updated.status == WorkStatus::Failure {
         match failed_item_retry_decision(repository, updated, planning).await? {
-            RetryDecision::Allowed => {
-                reopen_failed_item(updated);
+            // The scope changed, so the earlier approval no longer covers
+            // this work whatever caused the failure.
+            RetryDecision::Allowed { .. } => {
+                reopen_failed_item(updated, false);
                 updated.notes.push(format!(
                     "{} planner reopened failed work after a material recommendation change",
                     now.to_rfc3339()
@@ -798,7 +808,7 @@ async fn apply_recommendation_scope_change(
             }
             RetryDecision::Exhausted { failures } => {
                 updated.notes.push(format!(
-                    "{} planner kept the failed item closed: {} consecutive failure(s) reached the retry limit; an admin must reopen it",
+                    "{} planner kept the failed item closed: {} consecutive failure(s) caused by the work reached the retry limit; an admin must reopen it",
                     now.to_rfc3339(),
                     failures
                 ));
@@ -808,11 +818,19 @@ async fn apply_recommendation_scope_change(
     Ok(())
 }
 
-fn reopen_failed_item(item: &mut WorkItem) {
+/// Reopen a failed item for another attempt.
+///
+/// `keep_approval` is set when none of the failures since the last success
+/// were caused by the work (see [`crate::failure_cause`]): the approval was
+/// for this exact work and the failures say nothing against it.  Otherwise
+/// the approval is cleared and the item is decided again.
+pub(crate) fn reopen_failed_item(item: &mut WorkItem, keep_approval: bool) {
     item.status = WorkStatus::Planned;
     item.progress_pct = 0;
-    item.execution_approved = false;
-    item.approval_metadata = json!({});
+    if !keep_approval {
+        item.execution_approved = false;
+        item.approval_metadata = json!({});
+    }
     item.scheduled_for = None;
     item.started_at = None;
     item.finished_at = None;
@@ -821,87 +839,287 @@ fn reopen_failed_item(item: &mut WorkItem) {
 
 /// Outcome of the bounded retry policy for a failed work item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RetryDecision {
-    /// The planner may reopen the item now.
-    Allowed,
+pub(crate) enum RetryDecision {
+    /// The item may be reopened now.  `keep_approval` is true when every
+    /// failure since the last success was caused outside the work.
+    Allowed { keep_approval: bool },
     /// The exponential backoff after the last failure has not elapsed yet.
     CoolingDown {
         until: chrono::DateTime<chrono::Utc>,
         failures: usize,
     },
-    /// The item failed `failed_item_retry_max_attempts` times in a row; only
-    /// an admin (or a later success) reopens it.
+    /// The work itself failed `failed_item_retry_max_attempts` times in a
+    /// row; only an admin (or a later success) reopens it.
     Exhausted { failures: usize },
+}
+
+/// Failures of one item since its last success.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FailureHistory {
+    /// All failed executions since the last success.
+    pub failures: usize,
+    /// Those caused by the work itself (or not recognised).
+    pub attributable: usize,
+    pub last_failure_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+pub(crate) async fn failure_history(
+    repository: &dyn ConductorRepository,
+    item: &WorkItem,
+) -> Result<FailureHistory> {
+    let executions = repository
+        .list_work_executions_for_item(item.id, 1_000)
+        .await?;
+    let consecutive = crate::failure_cause::consecutive_failures(&executions);
+    Ok(FailureHistory {
+        failures: consecutive.len(),
+        attributable: consecutive
+            .iter()
+            .filter(|(_, cause)| cause.is_attributable())
+            .count(),
+        last_failure_at: consecutive
+            .iter()
+            .map(|(execution, _)| execution.finished_at.unwrap_or(execution.updated_at))
+            .max()
+            .or(item.finished_at),
+    })
 }
 
 /// Decide whether a failed item may be reopened automatically.
 ///
-/// The policy counts *consecutive* failed executions (those since the last
-/// successful execution of the item).  Once that count reaches
-/// `failed_item_retry_max_attempts` the item stays failed.  Below the cap,
+/// The cap counts only the *consecutive* failures (since the item's last
+/// successful execution) that the work itself caused: a failed test or
+/// verification, a rejected plan, or an unrecognised failure.  A Refiner
+/// outage, a validation environment that could not run, or an execution
+/// Conductor lost is no evidence against the work and never exhausts it.
+/// Once the attributable count reaches `failed_item_retry_max_attempts` the
+/// item stays failed.
+///
+/// The backoff still counts every consecutive failure, whatever its cause:
 /// each retry waits `failed_item_retry_backoff_seconds * 2^(failures - 1)`,
-/// capped at `failed_item_retry_max_backoff_seconds`, after the last failure.
-/// An item marked failed without any failed execution on record (for example
-/// by an admin) carries no failure evidence and is allowed immediately.
-async fn failed_item_retry_decision(
+/// capped at `failed_item_retry_max_backoff_seconds`, after the last
+/// failure.  That bounds what a persistent outage can cost.  An item marked
+/// failed without any failed execution on record (for example by an admin)
+/// carries no failure evidence and is allowed immediately.
+pub(crate) async fn failed_item_retry_decision(
     repository: &dyn ConductorRepository,
     item: &WorkItem,
     planning: &crate::config::PlanningConfig,
 ) -> Result<RetryDecision> {
-    let mut executions = repository
-        .list_work_executions_for_item(item.id, 1_000)
-        .await?;
-    executions.sort_by_key(|execution| {
-        std::cmp::Reverse(execution.finished_at.unwrap_or(execution.updated_at))
-    });
-    let consecutive_failures = executions
-        .iter()
-        .filter(|execution| {
-            matches!(
-                execution.status,
-                ExecutionStatus::Failure | ExecutionStatus::Success
-            )
-        })
-        .take_while(|execution| execution.status == ExecutionStatus::Failure)
-        .collect::<Vec<_>>();
     Ok(retry_decision(
-        consecutive_failures.len(),
-        consecutive_failures
-            .iter()
-            .map(|execution| execution.finished_at.unwrap_or(execution.updated_at))
-            .max()
-            .or(item.finished_at),
+        &failure_history(repository, item).await?,
         planning,
         now_utc(),
     ))
 }
 
-fn retry_decision(
-    failures: usize,
-    last_failure_at: Option<chrono::DateTime<chrono::Utc>>,
+pub(crate) fn retry_decision(
+    history: &FailureHistory,
     planning: &crate::config::PlanningConfig,
     now: chrono::DateTime<chrono::Utc>,
 ) -> RetryDecision {
-    if failures == 0 {
-        return RetryDecision::Allowed;
+    if history.failures == 0 {
+        return RetryDecision::Allowed {
+            keep_approval: false,
+        };
     }
-    if failures >= planning.failed_item_retry_max_attempts {
-        return RetryDecision::Exhausted { failures };
+    if history.attributable >= planning.failed_item_retry_max_attempts {
+        return RetryDecision::Exhausted {
+            failures: history.attributable,
+        };
     }
-    let Some(last_failure_at) = last_failure_at else {
-        return RetryDecision::Allowed;
+    let allowed = RetryDecision::Allowed {
+        keep_approval: history.attributable == 0,
+    };
+    let Some(last_failure_at) = history.last_failure_at else {
+        return allowed;
     };
     let base = planning.failed_item_retry_backoff_seconds;
     let ceiling = planning.failed_item_retry_max_backoff_seconds.max(base);
-    let exponent = u32::try_from(failures - 1).unwrap_or(u32::MAX).min(32);
+    let exponent = u32::try_from(history.failures - 1)
+        .unwrap_or(u32::MAX)
+        .min(32);
     let backoff_seconds = base.saturating_mul(1u64 << exponent).min(ceiling);
     let until = last_failure_at
         + chrono::Duration::seconds(i64::try_from(backoff_seconds).unwrap_or(i64::MAX / 1_000));
     if now < until {
-        RetryDecision::CoolingDown { until, failures }
+        RetryDecision::CoolingDown {
+            until,
+            failures: history.failures,
+        }
     } else {
-        RetryDecision::Allowed
+        allowed
     }
+}
+
+/// Reopen failed work that never had a fair attempt.
+///
+/// The planner reopens its own items while their recommendation is still
+/// produced (see [`upsert_recommendation`]).  Work from every other source
+/// (post-reset resolutions, intake, operators) had no retry path at all, so
+/// a single Refiner outage or timeout closed it for good.  This reopens such
+/// an item when every failure since its last success was caused outside the
+/// work and the backoff has elapsed.  The approval is kept: it was given for
+/// this exact work, and nothing about the work has been learned since.
+/// Items with any failure caused by the work stay closed for an operator.
+async fn requeue_failures_caused_elsewhere(
+    repository: &dyn ConductorRepository,
+    planning: &crate::config::PlanningConfig,
+) -> Result<usize> {
+    let mut reopened = 0usize;
+    for item in repository.list_work_items().await? {
+        if item.status != WorkStatus::Failure
+            || item.source == "planner"
+            || item.admin_override
+            || crate::reset_rca::generic_execution_blocker(&item).is_some()
+        {
+            continue;
+        }
+        let history = failure_history(repository, &item).await?;
+        if history.failures == 0 || history.attributable > 0 {
+            continue;
+        }
+        if retry_decision(&history, planning, now_utc())
+            != (RetryDecision::Allowed {
+                keep_approval: true,
+            })
+        {
+            continue;
+        }
+        let mut updated = item.clone();
+        reopen_failed_item(&mut updated, true);
+        if updated.execution_approved && metadata_schedule_now(&updated.approval_metadata) {
+            updated.scheduled_for = Some(now_utc());
+        }
+        updated.notes.push(format!(
+            "{} reopened after {} failure(s) that were not caused by the work; the approval stands",
+            now_utc().to_rfc3339(),
+            history.failures
+        ));
+        repository.save_work_item(&mut updated).await?;
+        reopened += 1;
+    }
+    Ok(reopened)
+}
+
+/// Where the work queue stands after a planning cycle.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct QueueSummary {
+    /// Approved and waiting, scheduled, or running.
+    pub runnable: usize,
+    /// Planned or on hold, waiting for an approval decision.
+    pub awaiting_approval: usize,
+    /// Held for a live operation or another operator decision.
+    pub on_hold: usize,
+    /// Failed; a retry is allowed after the backoff.
+    pub cooling_down: usize,
+    /// Failed; the work itself reached the retry limit.
+    pub exhausted: usize,
+    /// Failed planner items whose recommendation is no longer produced:
+    /// the finding behind them is no longer detected.
+    pub superseded: usize,
+    /// Failed items from other sources with a failure caused by the work.
+    pub closed_after_work_failure: usize,
+}
+
+impl QueueSummary {
+    pub fn is_drained(&self) -> bool {
+        self.runnable == 0
+    }
+}
+
+async fn summarize_queue(
+    repository: &dyn ConductorRepository,
+    recommendations: &[ImprovementRecommendation],
+    planning: &crate::config::PlanningConfig,
+) -> Result<QueueSummary> {
+    let active = recommendations
+        .iter()
+        .map(|recommendation| recommendation.dedupe_key.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    let now = now_utc();
+    let mut summary = QueueSummary::default();
+    for item in repository.list_work_items().await? {
+        match item.status {
+            WorkStatus::Scheduled | WorkStatus::InOperation => summary.runnable += 1,
+            WorkStatus::Planned | WorkStatus::OnHold if item.execution_approved => {
+                summary.runnable += 1
+            }
+            WorkStatus::Planned => summary.awaiting_approval += 1,
+            WorkStatus::OnHold => summary.on_hold += 1,
+            WorkStatus::Failure => {
+                if item.source == "planner"
+                    && !item
+                        .dedupe_key
+                        .as_deref()
+                        .is_some_and(|key| active.contains(key))
+                {
+                    summary.superseded += 1;
+                    continue;
+                }
+                let history = failure_history(repository, &item).await?;
+                match retry_decision(&history, planning, now) {
+                    RetryDecision::Exhausted { .. } => summary.exhausted += 1,
+                    RetryDecision::CoolingDown { .. } => summary.cooling_down += 1,
+                    RetryDecision::Allowed { .. } if item.source != "planner" => {
+                        summary.closed_after_work_failure += 1
+                    }
+                    // Reopened by the next planning cycle.
+                    RetryDecision::Allowed { .. } => summary.cooling_down += 1,
+                }
+            }
+            WorkStatus::Success | WorkStatus::Aborted => {}
+        }
+    }
+    Ok(summary)
+}
+
+/// Emit an event when the queue drains or starts flowing again, so a drained
+/// queue is never silent.  Only transitions are recorded.
+async fn record_queue_transition(
+    repository: &dyn ConductorRepository,
+    queue: &QueueSummary,
+) -> Result<()> {
+    const DRAINED: &str = "work_queue.drained";
+    const FLOWING: &str = "work_queue.flowing";
+    let previous = repository
+        .list_conductor_events_by_types(&[DRAINED, FLOWING], 1)
+        .await?
+        .into_iter()
+        .next();
+    let was_drained = previous.is_some_and(|event| event.event_type == DRAINED);
+    if queue.is_drained() == was_drained {
+        return Ok(());
+    }
+    let (event_type, message) = if queue.is_drained() {
+        (
+            DRAINED,
+            format!(
+                "Work queue drained: nothing is runnable ({} exhausted, {} cooling down, {} superseded, {} on hold, {} awaiting approval, {} closed after a work failure)",
+                queue.exhausted,
+                queue.cooling_down,
+                queue.superseded,
+                queue.on_hold,
+                queue.awaiting_approval,
+                queue.closed_after_work_failure
+            ),
+        )
+    } else {
+        (
+            FLOWING,
+            format!(
+                "Work queue flowing again: {} runnable item(s)",
+                queue.runnable
+            ),
+        )
+    };
+    repository
+        .insert_conductor_event(&crate::models::ConductorEvent::new(
+            event_type,
+            message,
+            serde_json::to_value(queue)?,
+        ))
+        .await
 }
 
 fn recommendation_to_value(recommendation: &ImprovementRecommendation) -> Value {
@@ -1952,7 +2170,24 @@ mod tests {
         )
         .await
         .expect("decision");
-        assert_eq!(decision, RetryDecision::Allowed);
+        assert_eq!(
+            decision,
+            RetryDecision::Allowed {
+                keep_approval: false
+            }
+        );
+    }
+
+    fn history(
+        failures: usize,
+        attributable: usize,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> FailureHistory {
+        FailureHistory {
+            failures,
+            attributable,
+            last_failure_at: Some(at),
+        }
     }
 
     #[test]
@@ -1964,8 +2199,11 @@ mod tests {
             ..crate::config::PlanningConfig::default()
         };
         let failed_at = now_utc();
-        let until = |failures| match retry_decision(failures, Some(failed_at), &planning, failed_at)
-        {
+        let until = |failures| match retry_decision(
+            &history(failures, failures, failed_at),
+            &planning,
+            failed_at,
+        ) {
             RetryDecision::CoolingDown { until, .. } => until - failed_at,
             other => panic!("expected cooldown, got {other:?}"),
         };
@@ -1974,21 +2212,24 @@ mod tests {
         assert_eq!(until(3), chrono::Duration::hours(4));
         assert_eq!(until(9), chrono::Duration::hours(4), "capped");
         assert_eq!(
-            retry_decision(0, Some(failed_at), &planning, failed_at),
-            RetryDecision::Allowed
+            retry_decision(&history(0, 0, failed_at), &planning, failed_at),
+            RetryDecision::Allowed {
+                keep_approval: false
+            }
         );
         assert_eq!(
-            retry_decision(10, Some(failed_at), &planning, failed_at),
+            retry_decision(&history(10, 10, failed_at), &planning, failed_at),
             RetryDecision::Exhausted { failures: 10 }
         );
         assert_eq!(
             retry_decision(
-                1,
-                Some(failed_at),
+                &history(1, 1, failed_at),
                 &planning,
                 failed_at + chrono::Duration::hours(1)
             ),
-            RetryDecision::Allowed
+            RetryDecision::Allowed {
+                keep_approval: false
+            }
         );
         let disabled = crate::config::PlanningConfig {
             failed_item_retry_max_attempts: 0,
@@ -1996,13 +2237,237 @@ mod tests {
         };
         assert_eq!(
             retry_decision(
-                1,
-                Some(failed_at),
+                &history(1, 1, failed_at),
                 &disabled,
                 failed_at + chrono::Duration::days(30)
             ),
             RetryDecision::Exhausted { failures: 1 }
         );
+    }
+
+    /// Failures caused outside the work never exhaust the item, but they
+    /// still lengthen the backoff, and the approval is kept on reopen.
+    #[test]
+    fn only_failures_caused_by_the_work_exhaust_an_item() {
+        let planning = crate::config::PlanningConfig {
+            failed_item_retry_max_attempts: 2,
+            failed_item_retry_backoff_seconds: 3_600,
+            failed_item_retry_max_backoff_seconds: 64 * 3_600,
+            ..crate::config::PlanningConfig::default()
+        };
+        let failed_at = now_utc();
+        // Five outages in a row: not exhausted, backoff 2^4 hours.
+        assert_eq!(
+            retry_decision(&history(5, 0, failed_at), &planning, failed_at),
+            RetryDecision::CoolingDown {
+                until: failed_at + chrono::Duration::hours(16),
+                failures: 5
+            }
+        );
+        assert_eq!(
+            retry_decision(
+                &history(5, 0, failed_at),
+                &planning,
+                failed_at + chrono::Duration::hours(16)
+            ),
+            RetryDecision::Allowed {
+                keep_approval: true
+            }
+        );
+        // One work failure among them: allowed, but decided again.
+        assert_eq!(
+            retry_decision(
+                &history(5, 1, failed_at),
+                &planning,
+                failed_at + chrono::Duration::hours(16)
+            ),
+            RetryDecision::Allowed {
+                keep_approval: false
+            }
+        );
+        assert_eq!(
+            retry_decision(&history(5, 2, failed_at), &planning, failed_at),
+            RetryDecision::Exhausted { failures: 2 }
+        );
+    }
+
+    async fn record_failure_with_error(
+        repository: &MemoryRepository,
+        item: &WorkItem,
+        finished_at: chrono::DateTime<chrono::Utc>,
+        error: &str,
+    ) {
+        let mut execution = WorkExecution::new(
+            item.id,
+            item.target_service.clone(),
+            item.delivery_stage,
+            item.rollout_strategy,
+        );
+        execution.mark_status(ExecutionStatus::Failure);
+        execution.error = Some(error.to_string());
+        execution.updated_at = finished_at;
+        execution.finished_at = Some(finished_at);
+        repository
+            .upsert_work_execution(&execution)
+            .await
+            .expect("execution");
+    }
+
+    fn approved_reset_resolution() -> WorkItem {
+        let mut item = WorkItem::from_new(NewWorkItem {
+            dedupe_key: Some("reset-resolution:req:0123456789abcdef".to_string()),
+            title: "Persist kernel traces across resets".to_string(),
+            summary: "Keep the pre-failure kernel log".to_string(),
+            target_service: Some("tracey".to_string()),
+            delivery_stage: Some(DeliveryStage::Development),
+            validated_stages: Vec::new(),
+            rollout_strategy: None,
+            status: Some(WorkStatus::Failure),
+            priority: Some(100),
+            progress_pct: Some(0),
+            admin_override: false,
+            execution_approved: true,
+            verification_required: Some(true),
+            tags: vec!["reset-resolution".to_string()],
+            plan: json!({"action": "resolve_reset_cause", "kind": "configuration"}),
+            depends_on: Vec::new(),
+            source: Some("conductor_post_reset_resolution".to_string()),
+            scheduled_for: None,
+        });
+        item.approval_metadata = json!({
+            "approved": true,
+            "schedule_now": true,
+            "mode": "owner_authorized_reset_resolution",
+        });
+        item
+    }
+
+    /// Work from outside the planner had no retry path: one Refiner outage
+    /// or timeout closed it for good.  It now reopens with its approval
+    /// once the backoff has passed, and stays closed after a work failure.
+    #[tokio::test]
+    async fn failures_caused_elsewhere_reopen_non_planner_work_with_its_approval() {
+        let planning = crate::config::PlanningConfig::default();
+        let repository = MemoryRepository::new();
+        let item = approved_reset_resolution();
+        repository.upsert_work_item(&item).await.expect("item");
+        let long_ago = now_utc() - chrono::Duration::days(8);
+        record_failure_with_error(&repository, &item, long_ago, "Refiner job 77 timed out").await;
+
+        assert_eq!(
+            requeue_failures_caused_elsewhere(&repository, &planning)
+                .await
+                .expect("requeue"),
+            1
+        );
+        let reopened = repository
+            .get_work_item(item.id)
+            .await
+            .expect("load")
+            .expect("item");
+        assert_eq!(reopened.status, WorkStatus::Planned);
+        assert!(reopened.execution_approved);
+        assert_eq!(
+            reopened.approval_metadata["mode"],
+            json!("owner_authorized_reset_resolution")
+        );
+        assert!(reopened.scheduled_for.is_some());
+
+        // A recent outage waits for the backoff.
+        let cooling = approved_reset_resolution();
+        repository.upsert_work_item(&cooling).await.expect("item");
+        record_failure_with_error(
+            &repository,
+            &cooling,
+            now_utc() - chrono::Duration::minutes(5),
+            "failed to create Refiner execution plan: status 503 Service Unavailable",
+        )
+        .await;
+        // A work failure keeps the item closed for an operator.
+        let broken = approved_reset_resolution();
+        repository.upsert_work_item(&broken).await.expect("item");
+        record_failure_with_error(&repository, &broken, long_ago, "verification failed").await;
+
+        assert_eq!(
+            requeue_failures_caused_elsewhere(&repository, &planning)
+                .await
+                .expect("requeue"),
+            0
+        );
+        for id in [cooling.id, broken.id] {
+            let item = repository
+                .get_work_item(id)
+                .await
+                .expect("load")
+                .expect("item");
+            assert_eq!(item.status, WorkStatus::Failure);
+        }
+    }
+
+    /// A drained queue is announced once, and so is its recovery.
+    #[tokio::test]
+    async fn drained_queue_is_announced_on_transition_only() {
+        let planning = crate::config::PlanningConfig::default();
+        let repository = MemoryRepository::new();
+        let (_, created) = plan_once(&repository, &pressure_recommendation(0.81, 3)).await;
+        let mut failed = created;
+        failed.status = WorkStatus::Failure;
+        failed.execution_approved = false;
+        repository.upsert_work_item(&failed).await.expect("fail");
+        for days in [3, 2] {
+            record_failure_with_error(
+                &repository,
+                &failed,
+                now_utc() - chrono::Duration::days(days),
+                "verification failed",
+            )
+            .await;
+        }
+
+        let active = vec![pressure_recommendation(0.81, 3)];
+        for _ in 0..2 {
+            let queue = summarize_queue(&repository, &active, &planning)
+                .await
+                .expect("summary");
+            assert!(queue.is_drained());
+            assert_eq!(queue.exhausted, 1);
+            record_queue_transition(&repository, &queue)
+                .await
+                .expect("transition");
+        }
+        let events = repository
+            .list_conductor_events_by_types(&["work_queue.drained", "work_queue.flowing"], 10)
+            .await
+            .expect("events");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].event_type, "work_queue.drained");
+
+        // Without its recommendation the failed item counts as superseded.
+        let queue = summarize_queue(&repository, &[], &planning)
+            .await
+            .expect("summary");
+        assert_eq!(queue.superseded, 1);
+        assert_eq!(queue.exhausted, 0);
+
+        let mut flowing = failed.clone();
+        flowing.status = WorkStatus::Scheduled;
+        flowing.execution_approved = true;
+        repository.upsert_work_item(&flowing).await.expect("flow");
+        let queue = summarize_queue(&repository, &active, &planning)
+            .await
+            .expect("summary");
+        assert_eq!(queue.runnable, 1);
+        // Keep the two events' timestamps distinct for the newest-first read.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        record_queue_transition(&repository, &queue)
+            .await
+            .expect("transition");
+        let events = repository
+            .list_conductor_events_by_types(&["work_queue.drained", "work_queue.flowing"], 10)
+            .await
+            .expect("events");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event_type, "work_queue.flowing");
     }
 
     #[test]
