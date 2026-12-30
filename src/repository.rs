@@ -195,6 +195,35 @@ pub trait ConductorRepository: Send + Sync {
         slug: &str,
     ) -> anyhow::Result<Option<ResearchProject>>;
 
+    /// The execution that followed a Refiner job, if Conductor dispatched it.
+    async fn find_work_execution_by_refiner_job(
+        &self,
+        refiner_job_id: &str,
+    ) -> anyhow::Result<Option<WorkExecution>>;
+
+    /// Store a challenge.  A retry with the same id and body is a
+    /// duplicate; the same id with a different body is a conflict.
+    async fn insert_challenge(
+        &self,
+        challenge: &crate::challenges::Challenge,
+    ) -> anyhow::Result<crate::challenges::ChallengeInsert>;
+    async fn get_challenge(
+        &self,
+        id: uuid::Uuid,
+    ) -> anyhow::Result<Option<crate::challenges::Challenge>>;
+    /// Newest first.
+    async fn list_challenges(
+        &self,
+        filter: &crate::challenges::ChallengeFilter,
+    ) -> anyhow::Result<Vec<crate::challenges::Challenge>>;
+    /// Record an outcome.  Write-once unless `update.overwrite` is set.
+    async fn record_challenge_outcome(
+        &self,
+        id: uuid::Uuid,
+        update: &crate::challenges::OutcomeUpdate,
+        recorded_by: &str,
+    ) -> anyhow::Result<crate::challenges::OutcomeWrite>;
+
     /// Remove bounded operational history while retaining recent evidence.
     /// Non-persistent implementations may use the default no-op.
     async fn prune_history(&self, _before: DateTime<Utc>) -> anyhow::Result<()> {

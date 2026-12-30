@@ -2718,6 +2718,12 @@ impl ConductorService {
         event.status = Some(cycle.status.as_str().to_string());
         self.publish_event(event);
         record_planning_cycle(true, started.elapsed().as_millis() as u64);
+        // Outcomes Conductor observes itself feed the challenge ledger.
+        match crate::challenges::fill_conductor_outcomes(self.repository.as_ref()).await {
+            Ok(0) => {}
+            Ok(written) => tracing::info!(written, "challenge outcomes recorded"),
+            Err(error) => tracing::warn!(%error, "challenge outcomes not recorded"),
+        }
         Ok(cycle)
     }
 
@@ -2984,6 +2990,25 @@ impl ConductorService {
                     }
 
                     self.repository.save_work_item(&mut item).await?;
+                    // The review is a challenge of "executing this is worth
+                    // it"; the execution that follows supplies its outcome.
+                    if let Err(error) = crate::challenges::record_approval(
+                        self.repository.as_ref(),
+                        &item,
+                        "gail_review",
+                        effective_approval,
+                        json!({
+                            "confidence": decision.confidence,
+                            "minimum_confidence": self.config.policy.ai_approval_min_confidence,
+                            "reason": decision.reason.clone(),
+                            "policy_verdict": policy.verdict.as_str(),
+                            "risk_level": policy.risk_level.clone(),
+                        }),
+                    )
+                    .await
+                    {
+                        tracing::warn!(%error, item = %item.id, "approval challenge not recorded");
+                    }
                     self.publish_event(event);
                 }
                 Ok(None) => break,
@@ -4611,6 +4636,21 @@ impl ConductorService {
                     now_utc().to_rfc3339()
                 ));
                 self.repository.save_work_item(&mut item).await?;
+                if let Err(error) = crate::challenges::record_approval(
+                    self.repository.as_ref(),
+                    &item,
+                    "automatic",
+                    true,
+                    json!({
+                        "mode": "automatic_execution",
+                        "policy_verdict": policy.verdict.as_str(),
+                        "risk_level": policy.risk_level.clone(),
+                    }),
+                )
+                .await
+                {
+                    tracing::warn!(%error, item = %item.id, "approval challenge not recorded");
+                }
             }
             work_items = self.repository.list_work_items().await?;
         }

@@ -149,11 +149,144 @@ pub fn build_router(service: ConductorService) -> Router {
             "/api/v1/public/research-projects",
             get(public_research_projects),
         )
+        .route(
+            "/api/v1/challenges",
+            get(list_challenges).post(create_challenge),
+        )
+        .route("/api/v1/challenges/scores", get(challenge_scores))
+        .route("/api/v1/challenges/{id}", get(get_challenge))
+        .route(
+            "/api/v1/challenges/{id}/outcome",
+            axum::routing::patch(record_challenge_outcome),
+        )
         .route("/api/v1/cycles", get(list_cycles))
         .route("/api/v1/discovery/runs", get(list_discovery_runs))
         .route("/api/v1/discovery/run", post(trigger_discovery))
         .route("/api/v1/planning/run", post(trigger_planning))
         .with_state(service)
+}
+
+/// Who recorded a ledger entry: the admin token, a Customers identity, or
+/// local development.
+fn ledger_principal(caller: &Caller) -> String {
+    match caller {
+        Caller::Admin => "admin".to_string(),
+        Caller::Customers(principal) => principal.source(),
+        Caller::InsecureDev => "insecure-dev".to_string(),
+        Caller::OpenRead => "anonymous".to_string(),
+    }
+}
+
+/// Record a challenge (`conductor:use`).  A retry with the same `id` and
+/// body returns the stored record (200); the same `id` with a different
+/// body is refused (409).
+async fn create_challenge(
+    State(service): State<ConductorService>,
+    headers: HeaderMap,
+    Json(request): Json<crate::challenges::NewChallenge>,
+) -> ApiResult<(StatusCode, Json<crate::challenges::Challenge>)> {
+    use crate::challenges::ChallengeInsert;
+    let caller = service.authorize(&headers, AccessLevel::Use).await?;
+    request.validate().map_err(ApiError::bad_request)?;
+    let challenge = request.into_challenge(&ledger_principal(&caller));
+    match service.repository.insert_challenge(&challenge).await? {
+        ChallengeInsert::Inserted(stored) => Ok((StatusCode::CREATED, Json(stored))),
+        ChallengeInsert::Duplicate(stored) => Ok((StatusCode::OK, Json(stored))),
+        ChallengeInsert::Conflict(_) => Err(ApiError::conflict(
+            "a different challenge is already recorded under this id",
+        )),
+    }
+}
+
+async fn list_challenges(
+    State(service): State<ConductorService>,
+    headers: HeaderMap,
+    Query(filter): Query<crate::challenges::ChallengeFilter>,
+) -> ApiResult<Json<serde_json::Value>> {
+    service.authorize_read(&headers).await?;
+    let challenges = service.repository.list_challenges(&filter).await?;
+    Ok(Json(json!({"challenges": challenges})))
+}
+
+async fn get_challenge(
+    State(service): State<ConductorService>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<crate::challenges::Challenge>> {
+    service.authorize_read(&headers).await?;
+    service
+        .repository
+        .get_challenge(id)
+        .await?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("challenge not found"))
+}
+
+/// Record a challenge's outcome (`conductor:use`).  Outcomes are
+/// write-once; replacing one needs `conductor:control` and
+/// `"overwrite": true`.
+async fn record_challenge_outcome(
+    State(service): State<ConductorService>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(update): Json<crate::challenges::OutcomeUpdate>,
+) -> ApiResult<Json<crate::challenges::Challenge>> {
+    use crate::challenges::OutcomeWrite;
+    let caller = if update.overwrite {
+        service.authorize_admin(&headers).await?
+    } else {
+        service.authorize(&headers, AccessLevel::Use).await?
+    };
+    update.validate().map_err(ApiError::bad_request)?;
+    match service
+        .repository
+        .record_challenge_outcome(id, &update, &ledger_principal(&caller))
+        .await?
+    {
+        OutcomeWrite::Written(stored) => Ok(Json(stored)),
+        OutcomeWrite::AlreadySet(_) => Err(ApiError::conflict(
+            "an outcome is already recorded; overwriting needs conductor:control and \"overwrite\": true",
+        )),
+        OutcomeWrite::NotFound => Err(ApiError::not_found("challenge not found")),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ChallengeScoresQuery {
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    challenger_id: Option<String>,
+}
+
+/// Per-challenger precision, recall, lift and value per compute, with the
+/// blocking rights the evidence supports.
+async fn challenge_scores(
+    State(service): State<ConductorService>,
+    headers: HeaderMap,
+    Query(query): Query<ChallengeScoresQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    service.authorize_read(&headers).await?;
+    let challenges = service
+        .repository
+        .list_challenges(&crate::challenges::ChallengeFilter {
+            challenger_id: query.challenger_id,
+            since: query.since,
+            limit: Some(crate::challenges::ChallengeFilter::MAX_LIMIT),
+            ..Default::default()
+        })
+        .await?;
+    let truncated = challenges.len() >= crate::challenges::ChallengeFilter::MAX_LIMIT;
+    let scores = crate::challenges::score_challengers(
+        &challenges,
+        crate::challenges::BOOTSTRAP_THRESHOLD,
+        crate::challenges::BOOTSTRAP_THRESHOLD_SOURCE,
+    );
+    Ok(Json(json!({
+        "scores": scores,
+        "challenges_considered": challenges.len(),
+        "truncated": truncated,
+        "threshold": crate::challenges::BOOTSTRAP_THRESHOLD,
+        "threshold_source": crate::challenges::BOOTSTRAP_THRESHOLD_SOURCE,
+    })))
 }
 
 async fn root() -> impl IntoResponse {
@@ -1867,6 +2000,106 @@ mod tests {
             axum::serve(listener, app).await.expect("mock server");
         });
         (base_url, state, handle)
+    }
+
+    /// The ledger contract other services rely on: idempotent create,
+    /// conflict on a reused id, write-once outcomes, filtered reads and
+    /// scores, all behind authentication.
+    #[tokio::test]
+    async fn challenge_ledger_round_trip() {
+        let app = build_router(test_service());
+        let id = Uuid::new_v4();
+        let body = json!({
+            "id": id,
+            "subject_kind": "refiner_job",
+            "subject_ref": "job-1",
+            "challenger_id": "refiner.verifier",
+            "challenger_version": "0.1.9005",
+            "claim": "the produced change is correct",
+            "verdict": "refuted",
+            "evidence": {"failing_test": "storage::postgres"},
+            "cost": {"cpu_s": 12.5, "wall_s": 30},
+        });
+
+        let (status, _) =
+            send_json(&app, "POST", "/api/v1/challenges", None, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, created) = send_json(
+            &app,
+            "POST",
+            "/api/v1/challenges",
+            Some("secret"),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created["recorded_by"], "admin");
+        let (status, _) = send_json(
+            &app,
+            "POST",
+            "/api/v1/challenges",
+            Some("secret"),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "retry is idempotent");
+        let mut different = body.clone();
+        different["claim"] = json!("something else");
+        let (status, _) = send_json(
+            &app,
+            "POST",
+            "/api/v1/challenges",
+            Some("secret"),
+            Some(different),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let mut unknown = body.clone();
+        unknown["id"] = json!(Uuid::new_v4());
+        unknown["subject_kind"] = json!("anything");
+        let (status, _) = send_json(
+            &app,
+            "POST",
+            "/api/v1/challenges",
+            Some("secret"),
+            Some(unknown),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let outcome = json!({"outcome": "bad", "outcome_source": "conductor.execution_outcome"});
+        let uri = format!("/api/v1/challenges/{id}/outcome");
+        let (status, stored) =
+            send_json(&app, "PATCH", &uri, Some("secret"), Some(outcome.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(stored["outcome"], "bad");
+        let (status, _) = send_json(&app, "PATCH", &uri, Some("secret"), Some(outcome)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "outcomes are write-once");
+
+        let (status, listed) = send_json(
+            &app,
+            "GET",
+            "/api/v1/challenges?subject_kind=refiner_job&subject_ref=job-1",
+            Some("secret"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed["challenges"].as_array().map(Vec::len), Some(1));
+
+        let (status, scores) = send_json(
+            &app,
+            "GET",
+            "/api/v1/challenges/scores",
+            Some("secret"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(scores["scores"][0]["challenger_id"], "refiner.verifier");
+        assert_eq!(scores["scores"][0]["true_positives"], 1);
+        assert_eq!(scores["scores"][0]["rights"], "advisory");
     }
 
     #[tokio::test]
