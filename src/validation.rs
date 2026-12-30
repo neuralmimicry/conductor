@@ -100,16 +100,30 @@ pub fn preview_independent_validation(
     }
 
     if repo_path.is_none() {
+        let has_remote = service
+            .and_then(|service| service.repo_url.as_deref())
+            .is_some_and(|url| !url.trim().is_empty());
+        let (completeness, summary) = if has_remote {
+            (
+                "planned",
+                "the produced change will be checked out from the repository remote; its commands are discovered from the produced tree",
+            )
+        } else {
+            (
+                "skipped",
+                "no local repository path or repository remote is available for independent validation",
+            )
+        };
         return IndependentValidationReport {
             enabled: true,
             enforced: config.require_success,
             passed: true,
-            completeness: "skipped".to_string(),
+            completeness: completeness.to_string(),
             repo_path: None,
             required_checks: required_checks.to_vec(),
             planned_commands,
             commands: Vec::new(),
-            summary: "no local repository path is available for independent validation".to_string(),
+            summary: summary.to_string(),
             ..IndependentValidationReport::empty()
         };
     }
@@ -250,7 +264,11 @@ pub async fn run_independent_validation(
         };
     }
 
-    let Some(repo_path) = repo_path else {
+    // The produced commit is fetched from its remote when the estate mount
+    // does not hold it, so a missing mount alone must not stop validation.
+    // Without either there is nothing to check out.
+    let change = &change_with_service_remote(change, service);
+    if repo_path.is_none() && change.repo_url.is_none() {
         return IndependentValidationReport {
             enabled: true,
             enforced: config.require_success,
@@ -260,17 +278,17 @@ pub async fn run_independent_validation(
             required_checks: required_checks.to_vec(),
             planned_commands,
             commands: Vec::new(),
-            summary: "no local repository path is available for independent validation".to_string(),
+            summary: "no local repository path or repository remote is available for independent validation".to_string(),
             ..IndependentValidationReport::empty()
         };
-    };
+    }
 
     let not_validated = |completeness: &str, summary: String| IndependentValidationReport {
         enabled: true,
         enforced: config.require_success,
         passed: !config.require_success,
         completeness: completeness.to_string(),
-        repo_path: Some(display_path(repo_path)),
+        repo_path: repo_path.map(display_path),
         required_checks: required_checks.to_vec(),
         planned_commands: planned_commands.clone(),
         commands: Vec::new(),
@@ -323,7 +341,7 @@ pub async fn run_independent_validation(
         )
         .await
     };
-    report.repo_path = Some(display_path(repo_path));
+    report.repo_path = repo_path.map(display_path);
     report.summary = format!(
         "{} (commit {})",
         report.summary,
@@ -360,17 +378,39 @@ impl ChangeCheckout {
     }
 }
 
+/// The produced change, with the service's repository as its remote when
+/// Refiner reported none.
+fn change_with_service_remote(
+    change: &ProducedChange,
+    service: Option<&ServiceSnapshot>,
+) -> ProducedChange {
+    let mut change = change.clone();
+    let has_remote = change
+        .repo_url
+        .as_deref()
+        .is_some_and(|url| !url.trim().is_empty());
+    if !has_remote {
+        change.repo_url = service
+            .and_then(|service| service.repo_url.as_deref())
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(ToString::to_string);
+    }
+    change
+}
+
 /// Check out the produced commit (or branch head) in a fresh directory.
 ///
 /// 1. `git clone --shared --no-checkout` of the estate mount (objects are
 ///    borrowed read-only; nothing is written to the mount), falling back to
-///    an empty repository when the mount is not a git checkout.
+///    an empty repository when there is no mount or it is not a git
+///    checkout.
 /// 2. If the commit is not present locally, fetch it, or the branch, from
 ///    the remote with `--depth 1`.
 /// 3. Detach at the commit and confirm `HEAD` matches the reported SHA.
 async fn checkout_produced_change(
     config: &ValidationConfig,
-    repo_path: &Path,
+    repo_path: Option<&Path>,
     change: &ProducedChange,
     github_token: Option<&str>,
 ) -> Result<ChangeCheckout, String> {
@@ -427,11 +467,16 @@ async fn checkout_produced_change(
     };
     let result = async {
         let dir_arg = dir.display().to_string();
-        let repo_arg = repo_path.display().to_string();
-        if git(config, None, &["clone", "--quiet", "--shared", "--no-checkout", &repo_arg, &dir_arg], None)
-            .await
-            .is_err()
-        {
+        let cloned = match repo_path {
+            Some(repo_path) => {
+                let repo_arg = repo_path.display().to_string();
+                git(config, None, &["clone", "--quiet", "--shared", "--no-checkout", &repo_arg, &dir_arg], None)
+                    .await
+                    .is_ok()
+            }
+            None => false,
+        };
+        if !cloned {
             tokio::fs::create_dir_all(&dir)
                 .await
                 .map_err(|error| format!("cannot create checkout directory: {error}"))?;
@@ -1057,7 +1102,7 @@ mod tests {
         );
         let local = checkout_produced_change(
             &config,
-            &fixture.mount,
+            Some(fixture.mount.as_path()),
             &ProducedChange {
                 commit_sha: Some(fixture.produced[..10].to_string()),
                 branch: None,
@@ -1078,7 +1123,7 @@ mod tests {
         // Branch only: the fetched head is validated.
         let branch = checkout_produced_change(
             &config,
-            &fixture.mount,
+            Some(fixture.mount.as_path()),
             &ProducedChange {
                 commit_sha: None,
                 branch: Some("conductor/work".to_string()),
@@ -1092,6 +1137,73 @@ mod tests {
         assert_eq!(branch.commit, fixture.produced);
         branch.remove().await;
         assert!(workspace_is_empty(&fixture.workspace));
+    }
+
+    /// A service with no estate mount is still validated: the produced
+    /// commit comes from its remote. Most "no local repository path"
+    /// failures were services whose repository is not mounted.
+    #[tokio::test]
+    async fn checkout_without_a_mount_fetches_from_the_remote() {
+        let fixture = fixture();
+        let config = fixture_config(&fixture.workspace);
+        let remote = checkout_produced_change(
+            &config,
+            None,
+            &ProducedChange {
+                commit_sha: Some(fixture.produced.clone()),
+                branch: Some("conductor/work".to_string()),
+                repo_url: Some(fixture.origin.display().to_string()),
+            },
+            None,
+        )
+        .await
+        .expect("remote checkout");
+        assert_eq!(remote.source, "remote");
+        assert_eq!(remote.commit, fixture.produced);
+        assert_eq!(
+            std::fs::read_to_string(remote.path().join("marker.txt")).unwrap(),
+            "produced\n"
+        );
+        remote.remove().await;
+        assert!(workspace_is_empty(&fixture.workspace));
+    }
+
+    #[tokio::test]
+    async fn unmounted_service_validates_against_its_remote() {
+        let fixture = fixture();
+        let config = fixture_config(&fixture.workspace);
+        let mut service = fixture_service(&fixture.mount);
+        service.repo_path = None;
+        let change = ProducedChange {
+            commit_sha: Some(fixture.produced.clone()),
+            branch: Some("conductor/work".to_string()),
+            repo_url: None,
+        };
+
+        // Neither a mount nor a remote: nothing to check out.
+        let report = run_independent_validation(&config, Some(&service), &[], &change, None).await;
+        assert!(!report.passed);
+        assert_eq!(report.completeness, "skipped");
+        assert!(
+            report.summary.contains("repository remote"),
+            "{}",
+            report.summary
+        );
+
+        // The service's repository stands in when Refiner reported no remote.
+        service.repo_url = Some(fixture.origin.display().to_string());
+        let report = run_independent_validation(&config, Some(&service), &[], &change, None).await;
+        assert_eq!(report.repo_path, None);
+        assert_eq!(report.checkout_source.as_deref(), Some("remote"));
+        assert_eq!(
+            report.validated_commit.as_deref(),
+            Some(fixture.produced.as_str())
+        );
+        if npm_available() {
+            assert!(report.passed, "{report:#?}");
+            assert_eq!(report.completeness, "full");
+        }
+        assert!(workspace_is_empty(&fixture.workspace), "checkout removed");
     }
 
     /// Fail closed: without a change identity, or when the reported commit
