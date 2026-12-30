@@ -2121,6 +2121,28 @@ mod tests {
         assert_eq!(compact_work_item_notes(&compacted), compacted, "idempotent");
     }
 
+    /// Only a real RFC 3339 timestamp is ignored when notes are compared:
+    /// messages that differ only in their first word stay distinct.
+    #[test]
+    fn only_a_real_timestamp_is_ignored_when_notes_are_compared() {
+        let notes = vec![
+            "planner reopened the item".to_string(),
+            "admin reopened the item".to_string(),
+            "2026-12-01 reopened the item".to_string(),
+            "2026-12-01T00:00:00Z reopened the item".to_string(),
+            "2026-12-02T00:00:00+01:00 reopened the item".to_string(),
+        ];
+        assert_eq!(
+            compact_work_item_notes(&notes),
+            vec![
+                "planner reopened the item".to_string(),
+                "admin reopened the item".to_string(),
+                "2026-12-01 reopened the item".to_string(),
+                "2026-12-02T00:00:00+01:00 reopened the item".to_string(),
+            ]
+        );
+    }
+
     #[test]
     fn compacted_notes_are_bounded_to_the_newest() {
         let notes = (0..WORK_ITEM_NOTES_RETAINED + 50)
