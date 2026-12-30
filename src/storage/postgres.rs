@@ -1588,6 +1588,29 @@ mod tests {
         })
     }
 
+    /// Runs offline: resolves the migrations exactly as `connect` does.
+    ///
+    /// sqlx records applied migrations by version number alone. Two files
+    /// with one number make startup fail on any database that applied
+    /// either of them (`VersionMismatch`), so this must hold for every
+    /// commit, with or without a test database.
+    #[tokio::test]
+    async fn migration_versions_are_unique() {
+        let migrator = Migrator::new(migrations_path().as_path())
+            .await
+            .expect("resolve migrations");
+        let mut seen = std::collections::BTreeMap::new();
+        for migration in migrator.iter() {
+            if let Some(previous) = seen.insert(migration.version, migration.description.clone()) {
+                panic!(
+                    "migration version {} is used twice: {previous:?} and {:?}",
+                    migration.version, migration.description
+                );
+            }
+        }
+        assert!(!seen.is_empty(), "no migrations resolved");
+    }
+
     #[tokio::test]
     async fn postgres_work_item_writes_are_versioned_and_conditional() {
         let Some(repository) = repository().await else {
