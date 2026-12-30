@@ -154,6 +154,10 @@ pub fn build_router(service: ConductorService) -> Router {
             get(list_challenges).post(create_challenge),
         )
         .route("/api/v1/challenges/scores", get(challenge_scores))
+        .route(
+            "/api/v1/challenges/analysis",
+            get(challenge_analysis).post(run_challenge_analysis),
+        )
         .route("/api/v1/challenges/{id}", get(get_challenge))
         .route(
             "/api/v1/challenges/{id}/outcome",
@@ -275,18 +279,44 @@ async fn challenge_scores(
         })
         .await?;
     let truncated = challenges.len() >= crate::challenges::ChallengeFilter::MAX_LIMIT;
-    let scores = crate::challenges::score_challengers(
-        &challenges,
-        crate::challenges::BOOTSTRAP_THRESHOLD,
-        crate::challenges::BOOTSTRAP_THRESHOLD_SOURCE,
-    );
+    let threshold =
+        crate::challenge_analysis::current_threshold(service.repository.as_ref()).await?;
+    let scores =
+        crate::challenges::score_challengers(&challenges, threshold.value, &threshold.source);
     Ok(Json(json!({
         "scores": scores,
         "challenges_considered": challenges.len(),
         "truncated": truncated,
-        "threshold": crate::challenges::BOOTSTRAP_THRESHOLD,
-        "threshold_source": crate::challenges::BOOTSTRAP_THRESHOLD_SOURCE,
+        "threshold": threshold.value,
+        "threshold_source": threshold.source,
     })))
+}
+
+/// The decision parameters in force, with their fits and history: the
+/// approval threshold t*, the false-approval cost C_FA, the value term
+/// V·C_FR and the ratio V.
+async fn challenge_analysis(
+    State(service): State<ConductorService>,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    service.authorize_read(&headers).await?;
+    Ok(Json(
+        crate::challenge_analysis::analysis_view(service.repository.as_ref()).await?,
+    ))
+}
+
+/// Run the analysis now (`conductor:control`), refitting even when no
+/// outcome has changed.  The apply and revert rules are the same as for the
+/// scheduled run.
+async fn run_challenge_analysis(
+    State(service): State<ConductorService>,
+    headers: HeaderMap,
+) -> ApiResult<Json<crate::challenge_analysis::AnalysisReport>> {
+    service.authorize_admin(&headers).await?;
+    Ok(Json(
+        crate::challenge_analysis::run_challenge_analysis(service.repository.as_ref(), true)
+            .await?,
+    ))
 }
 
 async fn root() -> impl IntoResponse {

@@ -223,6 +223,24 @@ pub trait ConductorRepository: Send + Sync {
         update: &crate::challenges::OutcomeUpdate,
         recorded_by: &str,
     ) -> anyhow::Result<crate::challenges::OutcomeWrite>;
+    async fn insert_challenger_score(
+        &self,
+        record: &crate::challenge_analysis::ScoreRecord,
+    ) -> anyhow::Result<()>;
+    async fn latest_challenger_score(
+        &self,
+        challenger_id: &str,
+    ) -> anyhow::Result<Option<crate::challenge_analysis::ScoreRecord>>;
+    async fn insert_parameter_fit(
+        &self,
+        fit: &crate::challenge_analysis::ParameterFit,
+    ) -> anyhow::Result<()>;
+    /// Newest first.
+    async fn list_parameter_fits(
+        &self,
+        parameter: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<crate::challenge_analysis::ParameterFit>>;
 
     /// Remove bounded operational history while retaining recent evidence.
     /// Non-persistent implementations may use the default no-op.

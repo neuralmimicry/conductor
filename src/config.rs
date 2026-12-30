@@ -320,6 +320,10 @@ pub struct PlanningConfig {
     pub max_repositories: usize,
     pub max_findings: usize,
     pub max_trends: usize,
+    /// How often the challenge-ledger analysis may refit its decision
+    /// parameters.  A run refits only when outcomes changed since the last
+    /// fit.  Zero disables the scheduled run (the API can still run it).
+    pub challenge_analysis_interval_seconds: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -783,6 +787,8 @@ impl Default for PlanningConfig {
             max_repositories: 24,
             max_findings: 24,
             max_trends: 24,
+            // Daily, as the owner's programme specifies.
+            challenge_analysis_interval_seconds: 86_400,
         }
     }
 }

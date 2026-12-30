@@ -2,6 +2,7 @@ pub mod app;
 pub mod approvals;
 pub mod auth;
 pub mod breaker;
+pub mod challenge_analysis;
 pub mod challenges;
 pub mod config;
 pub mod dashboard;

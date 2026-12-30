@@ -458,6 +458,15 @@ impl Rights {
             Self::Retired => "retired",
         }
     }
+
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "blocking" => Some(Self::Blocking),
+            "advisory" => Some(Self::Advisory),
+            "retired" => Some(Self::Retired),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

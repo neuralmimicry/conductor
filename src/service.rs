@@ -2724,7 +2724,41 @@ impl ConductorService {
             Ok(written) => tracing::info!(written, "challenge outcomes recorded"),
             Err(error) => tracing::warn!(%error, "challenge outcomes not recorded"),
         }
+        if let Err(error) = self.run_challenge_analysis_if_due().await {
+            tracing::warn!(%error, "challenge analysis not run");
+        }
         Ok(cycle)
+    }
+
+    /// Run the ledger analysis when the configured interval has passed since
+    /// the last fit.  The analysis itself refits only on changed outcomes.
+    async fn run_challenge_analysis_if_due(&self) -> Result<()> {
+        let interval = self.config.planning.challenge_analysis_interval_seconds;
+        if interval == 0 {
+            return Ok(());
+        }
+        let last = self
+            .repository
+            .list_parameter_fits(crate::challenge_analysis::THRESHOLD_PARAMETER, 1)
+            .await?;
+        let due = last.first().is_none_or(|fit| {
+            (now_utc() - fit.fitted_at).num_seconds() >= interval.min(i64::MAX as u64) as i64
+        });
+        if !due {
+            return Ok(());
+        }
+        let report =
+            crate::challenge_analysis::run_challenge_analysis(self.repository.as_ref(), false)
+                .await?;
+        if report.refitted {
+            tracing::info!(
+                threshold = report.threshold,
+                source = %report.threshold_source,
+                rights_changes = report.rights_changes.len(),
+                "challenge analysis refitted"
+            );
+        }
+        Ok(())
     }
 
     pub async fn run_version_tracking_cycle(&self) -> Result<()> {

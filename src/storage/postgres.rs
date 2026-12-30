@@ -1076,6 +1076,102 @@ impl ConductorRepository for PostgresRepository {
         })
     }
 
+    async fn insert_challenger_score(
+        &self,
+        record: &crate::challenge_analysis::ScoreRecord,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO challenger_scores (
+                id, computed_at, challenger_id, window_start, window_end,
+                rights, previous_rights, payload
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            "#,
+        )
+        .bind(record.id)
+        .bind(record.computed_at)
+        .bind(&record.challenger_id)
+        .bind(record.window_start)
+        .bind(record.window_end)
+        .bind(record.rights.as_str())
+        .bind(record.previous_rights.map(|rights| rights.as_str()))
+        .bind(Json(&record.payload))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn latest_challenger_score(
+        &self,
+        challenger_id: &str,
+    ) -> Result<Option<crate::challenge_analysis::ScoreRecord>> {
+        let row = sqlx::query(
+            r#"
+            SELECT * FROM challenger_scores
+            WHERE challenger_id = $1
+            ORDER BY computed_at DESC, id DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(challenger_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(map_challenger_score).transpose()
+    }
+
+    async fn insert_parameter_fit(
+        &self,
+        fit: &crate::challenge_analysis::ParameterFit,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO decision_parameter_fits (
+                id, parameter, fitted_at, source, window_start, window_end,
+                sample_size, estimate, interval_low, interval_high, applied,
+                previous_value, payload
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            "#,
+        )
+        .bind(fit.id)
+        .bind(&fit.parameter)
+        .bind(fit.fitted_at)
+        .bind(fit.source.as_str())
+        .bind(fit.window_start)
+        .bind(fit.window_end)
+        .bind(fit.sample_size)
+        .bind(fit.estimate)
+        .bind(fit.interval_low)
+        .bind(fit.interval_high)
+        .bind(fit.applied)
+        .bind(fit.previous_value)
+        .bind(Json(&fit.payload))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_parameter_fits(
+        &self,
+        parameter: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::challenge_analysis::ParameterFit>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM decision_parameter_fits
+            WHERE parameter = $1
+            ORDER BY fitted_at DESC, id DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(parameter)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(map_parameter_fit).collect()
+    }
+
     async fn insert_improvement_cycle(&self, cycle: &ImprovementCycle) -> Result<()> {
         sqlx::query(
             r#"
@@ -1714,6 +1810,44 @@ fn map_challenge(row: PgRow) -> Result<crate::challenges::Challenge> {
         outcome_source: row.try_get("outcome_source")?,
         outcome_at: row.try_get("outcome_at")?,
         outcome_recorded_by: row.try_get("outcome_recorded_by")?,
+    })
+}
+
+fn map_challenger_score(row: PgRow) -> Result<crate::challenge_analysis::ScoreRecord> {
+    use crate::challenges::Rights;
+    let rights: String = row.try_get("rights")?;
+    let previous: Option<String> = row.try_get("previous_rights")?;
+    Ok(crate::challenge_analysis::ScoreRecord {
+        id: row.try_get("id")?,
+        computed_at: row.try_get("computed_at")?,
+        challenger_id: row.try_get("challenger_id")?,
+        window_start: row.try_get("window_start")?,
+        window_end: row.try_get("window_end")?,
+        rights: Rights::from_db(&rights).with_context(|| format!("unknown rights {rights}"))?,
+        // A value this image does not know reads as no previous rights.
+        previous_rights: previous.as_deref().and_then(Rights::from_db),
+        payload: row.try_get::<Json<Value>, _>("payload")?.0,
+    })
+}
+
+fn map_parameter_fit(row: PgRow) -> Result<crate::challenge_analysis::ParameterFit> {
+    use crate::challenge_analysis::FitSource;
+    let source: String = row.try_get("source")?;
+    Ok(crate::challenge_analysis::ParameterFit {
+        id: row.try_get("id")?,
+        parameter: row.try_get("parameter")?,
+        fitted_at: row.try_get("fitted_at")?,
+        source: FitSource::from_db(&source)
+            .with_context(|| format!("unknown fit source {source}"))?,
+        window_start: row.try_get("window_start")?,
+        window_end: row.try_get("window_end")?,
+        sample_size: row.try_get("sample_size")?,
+        estimate: row.try_get("estimate")?,
+        interval_low: row.try_get("interval_low")?,
+        interval_high: row.try_get("interval_high")?,
+        applied: row.try_get("applied")?,
+        previous_value: row.try_get("previous_value")?,
+        payload: row.try_get::<Json<Value>, _>("payload")?.0,
     })
 }
 

@@ -43,6 +43,8 @@ pub struct MemoryRepository {
     maintenance_observations: RwLock<HashMap<String, MaintenanceObservation>>,
     research_projects: RwLock<HashMap<Uuid, ResearchProject>>,
     challenges: RwLock<HashMap<Uuid, crate::challenges::Challenge>>,
+    challenger_scores: RwLock<Vec<crate::challenge_analysis::ScoreRecord>>,
+    parameter_fits: RwLock<Vec<crate::challenge_analysis::ParameterFit>>,
     claim_guard: Mutex<()>,
 }
 
@@ -598,6 +600,57 @@ impl ConductorRepository for MemoryRepository {
         }
         crate::challenges::apply_outcome(challenge, update, recorded_by);
         Ok(OutcomeWrite::Written(challenge.clone()))
+    }
+
+    async fn insert_challenger_score(
+        &self,
+        record: &crate::challenge_analysis::ScoreRecord,
+    ) -> Result<()> {
+        self.challenger_scores.write().await.push(record.clone());
+        Ok(())
+    }
+
+    async fn latest_challenger_score(
+        &self,
+        challenger_id: &str,
+    ) -> Result<Option<crate::challenge_analysis::ScoreRecord>> {
+        Ok(self
+            .challenger_scores
+            .read()
+            .await
+            .iter()
+            .filter(|record| record.challenger_id == challenger_id)
+            .max_by_key(|record| record.computed_at)
+            .cloned())
+    }
+
+    async fn insert_parameter_fit(
+        &self,
+        fit: &crate::challenge_analysis::ParameterFit,
+    ) -> Result<()> {
+        self.parameter_fits.write().await.push(fit.clone());
+        Ok(())
+    }
+
+    async fn list_parameter_fits(
+        &self,
+        parameter: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::challenge_analysis::ParameterFit>> {
+        let mut fits = self
+            .parameter_fits
+            .read()
+            .await
+            .iter()
+            .filter(|fit| fit.parameter == parameter)
+            .cloned()
+            .collect::<Vec<_>>();
+        // Newest first; rows written in the same run keep insertion order
+        // reversed.
+        fits.reverse();
+        fits.sort_by(|left, right| right.fitted_at.cmp(&left.fitted_at));
+        fits.truncate(limit);
+        Ok(fits)
     }
 
     async fn insert_improvement_cycle(&self, cycle: &ImprovementCycle) -> Result<()> {
