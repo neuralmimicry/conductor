@@ -504,6 +504,25 @@ impl ConductorRepository for MemoryRepository {
         Ok(items)
     }
 
+    async fn list_refiner_version_trials(
+        &self,
+        refiner_version: &str,
+    ) -> Result<Vec<WorkExecution>> {
+        let executions = self.executions.read().await;
+        Ok(executions
+            .values()
+            .filter(|execution| {
+                crate::breaker::dispatched_refiner_version(execution) == Some(refiner_version)
+            })
+            .map(|execution| WorkExecution {
+                request_payload: serde_json::json!({}),
+                latest_payload: serde_json::json!({}),
+                verification: serde_json::json!({}),
+                ..execution.clone()
+            })
+            .collect())
+    }
+
     async fn insert_improvement_cycle(&self, cycle: &ImprovementCycle) -> Result<()> {
         self.cycles.write().await.push(cycle.clone());
         Ok(())

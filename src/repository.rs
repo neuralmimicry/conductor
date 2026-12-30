@@ -158,6 +158,14 @@ pub trait ConductorRepository: Send + Sync {
         work_item_id: uuid::Uuid,
         limit: usize,
     ) -> anyhow::Result<Vec<WorkExecution>>;
+    /// Every execution dispatched to this Refiner build (see
+    /// [`crate::breaker::refiner_version`]), without its request, latest and
+    /// verification payloads: they are large, and the breaker reads this
+    /// list in every cycle.
+    async fn list_refiner_version_trials(
+        &self,
+        refiner_version: &str,
+    ) -> anyhow::Result<Vec<WorkExecution>>;
 
     async fn insert_improvement_cycle(&self, cycle: &ImprovementCycle) -> anyhow::Result<()>;
     async fn list_improvement_cycles(&self, limit: usize) -> anyhow::Result<Vec<ImprovementCycle>>;
