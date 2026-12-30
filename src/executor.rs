@@ -3286,8 +3286,21 @@ async fn poll_refiner_job(
     repository: &dyn ConductorRepository,
     event_callback: Option<&ExecutionEventCallback>,
 ) -> Result<Value> {
-    let deadline = tokio::time::Instant::now()
-        + Duration::from_secs(config.execution.job_timeout_seconds.max(30));
+    // Follow the job for as long as it makes progress.  Only a job that has
+    // shown no progress for longer than any finished Refiner run for the
+    // same repository and workflow took in total is abandoned.  Queue time
+    // in Refiner and a CI run still in progress are not a hang.
+    let limit = follow_limit(repository, config, execution).await;
+    let quiet_limit = Duration::from_secs(limit.seconds);
+    tracing::debug!(
+        target: "conductor::refiner",
+        job_id,
+        limit_seconds = limit.seconds,
+        source = %limit.source,
+        "following Refiner job"
+    );
+    let mut last_progress = tokio::time::Instant::now();
+    let mut last_signature: Option<String> = None;
     let poll_interval = Duration::from_secs(config.execution.poll_interval_seconds.max(1));
     // Refiner may accept a job immediately but leave it queued while its
     // workers are busy. Keep the durable execution lease alive even when a
@@ -3326,7 +3339,7 @@ async fn poll_refiner_job(
                 let backoff_seconds = REFINER_POLL_TRANSIENT_RETRY_BASE_SECONDS
                     .saturating_mul(1u64 << (transient_failures - 1));
                 let backoff = Duration::from_secs(backoff_seconds);
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let remaining = quiet_limit.saturating_sub(last_progress.elapsed());
                 if remaining <= backoff {
                     return Err(anyhow!(
                         "failed to poll Refiner job {} before deadline after {} transient retries: {error:#}",
@@ -3354,7 +3367,7 @@ async fn poll_refiner_job(
                 let backoff_seconds = REFINER_POLL_TRANSIENT_RETRY_BASE_SECONDS
                     .saturating_mul(1u64 << (not_found_failures - 1));
                 let backoff = Duration::from_secs(backoff_seconds);
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let remaining = quiet_limit.saturating_sub(last_progress.elapsed());
                 if remaining <= backoff {
                     return Err(anyhow!(
                         "Refiner job {} remained unavailable after {} publication retries: {error:#}",
@@ -3382,6 +3395,12 @@ async fn poll_refiner_job(
                 ));
             }
         };
+        let signature = refiner_progress_signature(&detail);
+        if refiner_ci_in_progress(&detail) || last_signature.as_deref() != Some(signature.as_str())
+        {
+            last_progress = tokio::time::Instant::now();
+            last_signature = Some(signature);
+        }
         execution.latest_payload = detail.clone();
         let status = refiner_effective_status(&detail);
         let progress = detail
@@ -3467,11 +3486,159 @@ async fn poll_refiner_job(
             }
             return Ok(detail);
         }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(anyhow!("Refiner job {} timed out", job_id));
+        if last_progress.elapsed() >= quiet_limit {
+            return Err(anyhow!(
+                "Refiner job {} timed out: no progress for {} s (limit {} s, {})",
+                job_id,
+                last_progress.elapsed().as_secs(),
+                limit.seconds,
+                limit.source
+            ));
         }
         tokio::time::sleep(poll_interval).await;
     }
+}
+
+/// How long Conductor keeps following a Refiner job that shows no progress.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FollowLimit {
+    seconds: u64,
+    /// Where the limit came from, for the audit trail.
+    source: String,
+}
+
+/// A query window, not a decision bound: the newest executions hold the
+/// Refiner runs that matter for the running Refiner and repository.
+const FOLLOW_LIMIT_EXECUTION_WINDOW: usize = 2_000;
+
+/// The longest run Refiner finished for the same repository and workflow,
+/// from execution history.  No finished run can have gone without progress
+/// for longer than it ran, so a job quiet for longer than that is unlike any
+/// that finished.  Until such a run is on record, the configured job timeout
+/// is used and labelled as the bootstrap.
+async fn follow_limit(
+    repository: &dyn ConductorRepository,
+    config: &ConductorConfig,
+    execution: &WorkExecution,
+) -> FollowLimit {
+    let key = |payload: &Value, field: &str| {
+        payload
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
+    };
+    let repo_url = key(&execution.request_payload, "repo_url");
+    let workflow = key(&execution.request_payload, "workflow");
+    let history = repository
+        .list_work_executions(FOLLOW_LIMIT_EXECUTION_WINDOW)
+        .await
+        .unwrap_or_default();
+    let runs = history
+        .iter()
+        .filter(|other| other.id != execution.id)
+        .filter(|other| {
+            key(&other.request_payload, "repo_url") == repo_url
+                && key(&other.request_payload, "workflow") == workflow
+        })
+        .filter_map(|other| finished_refiner_run_seconds(&other.latest_payload))
+        .collect::<Vec<_>>();
+    let poll_floor = config
+        .execution
+        .poll_interval_seconds
+        .max(1)
+        .saturating_mul(2);
+    match runs.iter().max() {
+        Some(longest) => FollowLimit {
+            seconds: (*longest).max(poll_floor),
+            source: format!(
+                "measured: longest of {} finished Refiner run(s) for {} / {}",
+                runs.len(),
+                if repo_url.is_empty() { "no repository" } else { repo_url.as_str() },
+                if workflow.is_empty() { "default workflow" } else { workflow.as_str() },
+            ),
+        },
+        None => FollowLimit {
+            seconds: config.execution.job_timeout_seconds.max(30),
+            source: "bootstrap: configured job timeout; no finished Refiner run on record for this repository and workflow".to_string(),
+        },
+    }
+}
+
+/// Seconds a Refiner job ran, if Refiner itself finished it (completed or
+/// failed).  Cancelled and stopped jobs may have been stopped by Conductor
+/// and are not evidence of how long a run takes.
+fn finished_refiner_run_seconds(detail: &Value) -> Option<u64> {
+    let status = detail.get("status").and_then(Value::as_str)?;
+    if !matches!(status, "completed" | "failed") {
+        return None;
+    }
+    let started = parse_refiner_timestamp(detail.get("started_at")?.as_str()?)?;
+    let finished = parse_refiner_timestamp(detail.get("finished_at")?.as_str()?)?;
+    u64::try_from((finished - started).num_seconds()).ok()
+}
+
+/// Refiner writes job timestamps as `dd/mm/YYYY HH:MM:SS` (UTC); accept
+/// RFC 3339 too.
+fn parse_refiner_timestamp(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let value = value.trim();
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(value) {
+        return Some(parsed.with_timezone(&chrono::Utc));
+    }
+    chrono::NaiveDateTime::parse_from_str(value, "%d/%m/%Y %H:%M:%S")
+        .ok()
+        .map(|naive| naive.and_utc())
+}
+
+/// What changes in a job's detail while it makes progress: its status,
+/// progress, stage states, last update, log tail and pushed commit.
+fn refiner_progress_signature(detail: &Value) -> String {
+    let stages = detail
+        .get("stages")
+        .and_then(Value::as_array)
+        .map(|stages| {
+            stages
+                .iter()
+                .map(|stage| {
+                    format!(
+                        "{}:{}",
+                        stage.get("name").and_then(Value::as_str).unwrap_or(""),
+                        stage.get("status").and_then(Value::as_str).unwrap_or("")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    let logs = detail.get("logs").and_then(Value::as_array);
+    json!({
+        "status": detail.get("status"),
+        "progress": detail.get("progress"),
+        "stages": stages,
+        "updated_at": detail.get("updated_at"),
+        "log_count": logs.map(Vec::len),
+        "last_log": logs.and_then(|logs| logs.last()).and_then(|line| line.get("ts")),
+        "commit": detail.pointer("/repo_info/commit_sha"),
+    })
+    .to_string()
+}
+
+/// True while Refiner has pushed the change and is waiting for its CI
+/// verdict: the commit is recorded and no GitHub Actions report is yet.
+fn refiner_ci_in_progress(detail: &Value) -> bool {
+    let running = matches!(
+        detail.get("status").and_then(Value::as_str),
+        Some("running" | "queued")
+    );
+    let pushed = detail
+        .pointer("/repo_info/commit_sha")
+        .and_then(Value::as_str)
+        .is_some_and(|sha| !sha.trim().is_empty());
+    let reported = detail
+        .pointer("/repo_info/github_actions")
+        .is_some_and(|report| !report.is_null());
+    running && pushed && !reported
 }
 
 fn refiner_effective_status(detail: &Value) -> String {
@@ -5144,6 +5311,237 @@ mod tests {
         );
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         handle.abort();
+    }
+
+    /// A Refiner surface whose job reports progress for `progress_polls`
+    /// polls and then completes; with `stuck`, it never changes at all.
+    async fn spawn_progressing_refiner_surface(
+        progress_polls: usize,
+        stuck: bool,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/api/jobs/{job_id}",
+            get(move || {
+                let polls = Arc::clone(&polls);
+                async move {
+                    let poll = polls.fetch_add(1, Ordering::SeqCst);
+                    if stuck {
+                        return Json(json!({
+                            "status": "running",
+                            "progress": 15,
+                            "updated_at": "23/12/2026 11:22:43",
+                            "stages": [{"name": "execute", "status": "running"}],
+                        }));
+                    }
+                    if poll < progress_polls {
+                        Json(json!({
+                            "status": "running",
+                            "progress": 15,
+                            "updated_at": format!("23/12/2026 11:{:02}:00", poll),
+                            "stages": [{"name": "execute", "status": "running"}],
+                        }))
+                    } else {
+                        Json(json!({"status": "completed", "stages": []}))
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind progressing Refiner surface");
+        let addr = listener.local_addr().expect("progressing Refiner addr");
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve progressing Refiner surface");
+        });
+        (format!("http://{}", addr), handle)
+    }
+
+    fn finished_run(repo_url: &str, workflow: &str, seconds: i64, status: &str) -> WorkExecution {
+        let mut execution = WorkExecution::new(
+            Uuid::new_v4(),
+            None,
+            DeliveryStage::Development,
+            RolloutStrategy::Direct,
+        );
+        execution.request_payload = json!({"repo_url": repo_url, "workflow": workflow});
+        let started =
+            chrono::NaiveDateTime::parse_from_str("23/12/2026 10:00:00", "%d/%m/%Y %H:%M:%S")
+                .expect("time");
+        let finished = started + ChronoDuration::seconds(seconds);
+        execution.latest_payload = json!({
+            "status": status,
+            "started_at": started.format("%d/%m/%Y %H:%M:%S").to_string(),
+            "finished_at": finished.format("%d/%m/%Y %H:%M:%S").to_string(),
+        });
+        execution.mark_status(ExecutionStatus::Success);
+        execution
+    }
+
+    #[tokio::test]
+    async fn follow_limit_is_the_longest_finished_run_or_the_labelled_bootstrap() {
+        let repository = MemoryRepository::new();
+        let mut config = ConductorConfig::default();
+        config.execution.job_timeout_seconds = 1_800;
+        let mut current = WorkExecution::new(
+            Uuid::new_v4(),
+            None,
+            DeliveryStage::Development,
+            RolloutStrategy::Direct,
+        );
+        current.request_payload = json!({
+            "repo_url": "https://github.com/neuralmimicry/conductor",
+            "workflow": "project_solver",
+        });
+
+        let limit = follow_limit(&repository, &config, &current).await;
+        assert_eq!(limit.seconds, 1_800);
+        assert!(limit.source.starts_with("bootstrap"), "{}", limit.source);
+
+        for execution in [
+            finished_run(
+                "https://github.com/neuralmimicry/conductor",
+                "project_solver",
+                2_400,
+                "completed",
+            ),
+            finished_run(
+                "https://github.com/neuralmimicry/conductor",
+                "project_solver",
+                3_600,
+                "failed",
+            ),
+            // Not evidence: stopped by someone else, another repository or
+            // another workflow.
+            finished_run(
+                "https://github.com/neuralmimicry/conductor",
+                "project_solver",
+                90_000,
+                "cancelled",
+            ),
+            finished_run(
+                "https://github.com/neuralmimicry/gail",
+                "project_solver",
+                50_000,
+                "completed",
+            ),
+            finished_run(
+                "https://github.com/neuralmimicry/conductor",
+                "rollback",
+                40_000,
+                "completed",
+            ),
+        ] {
+            repository
+                .upsert_work_execution(&execution)
+                .await
+                .expect("execution");
+        }
+        let limit = follow_limit(&repository, &config, &current).await;
+        assert_eq!(limit.seconds, 3_600);
+        assert!(
+            limit.source.starts_with("measured: longest of 2"),
+            "{}",
+            limit.source
+        );
+
+        assert!(parse_refiner_timestamp("2026-12-23T10:00:00Z").is_some());
+        assert!(parse_refiner_timestamp("23/12/2026 10:00:00").is_some());
+        assert!(parse_refiner_timestamp("yesterday").is_none());
+    }
+
+    #[test]
+    fn a_pushed_change_waiting_for_ci_is_in_progress() {
+        let waiting = json!({"status": "running", "repo_info": {"commit_sha": "abc"}});
+        assert!(refiner_ci_in_progress(&waiting));
+        let reported = json!({"status": "running", "repo_info": {"commit_sha": "abc", "github_actions": {"succeeded": true}}});
+        assert!(!refiner_ci_in_progress(&reported));
+        let not_pushed = json!({"status": "running", "repo_info": {}});
+        assert!(!refiner_ci_in_progress(&not_pushed));
+    }
+
+    async fn poll_with_history(base_url: String, limit_seconds: i64) -> Result<Value> {
+        let mut config = ConductorConfig::default();
+        config.integrations.refiner.base_url = Some(base_url.clone());
+        config.integrations.refiner.timeout_seconds = 5;
+        config.execution.poll_interval_seconds = 1;
+        config.execution.job_timeout_seconds = 30;
+        let repository = Arc::new(MemoryRepository::new());
+        repository
+            .upsert_work_execution(&finished_run(
+                "https://github.com/neuralmimicry/conductor",
+                "project_solver",
+                limit_seconds,
+                "completed",
+            ))
+            .await
+            .expect("history");
+        let item = WorkItem::from_new(NewWorkItem {
+            dedupe_key: Some("poll:progress".to_string()),
+            title: "Follow a progressing job".to_string(),
+            summary: "Fixture".to_string(),
+            target_service: Some("conductor".to_string()),
+            delivery_stage: Some(DeliveryStage::Development),
+            validated_stages: vec![],
+            rollout_strategy: Some(RolloutStrategy::Canary),
+            status: Some(WorkStatus::InOperation),
+            priority: Some(80),
+            progress_pct: Some(40),
+            admin_override: false,
+            execution_approved: true,
+            verification_required: Some(true),
+            tags: vec![],
+            plan: json!({"action": "poll"}),
+            depends_on: vec![],
+            source: None,
+            scheduled_for: None,
+        });
+        repository.upsert_work_item(&item).await.expect("item");
+        let mut execution = WorkExecution::new(
+            item.id,
+            item.target_service.clone(),
+            item.delivery_stage,
+            item.rollout_strategy,
+        );
+        execution.request_payload = json!({
+            "repo_url": "https://github.com/neuralmimicry/conductor",
+            "workflow": "project_solver",
+        });
+        poll_refiner_job(
+            &build_http_client(5).expect("client"),
+            &config,
+            &base_url,
+            "progressing-job",
+            &mut item.clone(),
+            &mut execution,
+            repository.as_ref(),
+            None,
+        )
+        .await
+    }
+
+    /// The fixed deadline cancelled jobs that were still working (the last
+    /// six were updated a minute before Conductor gave up).  A job that keeps
+    /// making progress is followed past the limit; one that stops is not.
+    #[tokio::test]
+    async fn poll_follows_a_progressing_job_past_its_quiet_limit() {
+        let (base_url, server) = spawn_progressing_refiner_surface(5, false).await;
+        let detail = poll_with_history(base_url, 2)
+            .await
+            .expect("a progressing job is followed to completion");
+        assert_eq!(detail["status"], "completed");
+        server.abort();
+
+        let (base_url, server) = spawn_progressing_refiner_surface(0, true).await;
+        let error = poll_with_history(base_url, 2)
+            .await
+            .expect_err("a job without progress is abandoned");
+        let message = format!("{error:#}");
+        assert!(message.contains("timed out: no progress"), "{message}");
+        assert!(message.contains("measured"), "{message}");
+        server.abort();
     }
 
     #[tokio::test]
