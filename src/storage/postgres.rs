@@ -1533,36 +1533,86 @@ fn map_research_project(row: PgRow) -> Result<ResearchProject> {
 
 #[cfg(test)]
 mod tests {
-    //! Database-backed checks of the work-item concurrency contract.
+    //! Database-backed checks of the work-item storage contract.
     //!
     //! These run only when `CONDUCTOR_TEST_DATABASE_URL` points at a
-    //! disposable Postgres database (migrations are applied to it), for
-    //! example:
+    //! disposable Postgres server whose user may create databases. Each test
+    //! creates its own empty database on that server and applies every
+    //! migration to it, so tests that claim "any due item" cannot take each
+    //! other's fixtures. For example:
     //!
     //! ```text
-    //! podman run -d --rm --name conductor-test-pg -p 55432:5432 \
+    //! podman run -d --rm --name conductor-test-pg -p 127.0.0.1:55432:5432 \
     //!   -e POSTGRES_PASSWORD=conductor -e POSTGRES_DB=conductor postgres:16
     //! CONDUCTOR_TEST_DATABASE_URL=postgres://postgres:conductor@127.0.0.1:55432/conductor \
     //!   cargo test storage::postgres
     //! ```
     //!
     //! Without the variable they return early, so the default suite stays
-    //! offline.
+    //! offline. CI sets `CONDUCTOR_TEST_DATABASE_REQUIRED`, which turns a
+    //! missing database into a failure instead of a silent skip.
     use super::*;
     use crate::models::NewWorkItem;
     use serde_json::json;
+    use sqlx::{Connection, Executor, PgConnection};
+
+    const REQUIRED_VARIABLE: &str = "CONDUCTOR_TEST_DATABASE_REQUIRED";
 
     async fn repository() -> Option<PostgresRepository> {
-        let url = std::env::var("CONDUCTOR_TEST_DATABASE_URL").ok()?;
+        let Ok(server_url) = std::env::var("CONDUCTOR_TEST_DATABASE_URL") else {
+            assert!(
+                std::env::var_os(REQUIRED_VARIABLE).is_none(),
+                "{REQUIRED_VARIABLE} is set but CONDUCTOR_TEST_DATABASE_URL is not, \
+                 so the database tests would be skipped"
+            );
+            eprintln!("CONDUCTOR_TEST_DATABASE_URL unset; skipping Postgres test");
+            return None;
+        };
+        let database = format!("conductor_test_{}", Uuid::new_v4().simple());
+        let mut admin = PgConnection::connect(&server_url)
+            .await
+            .expect("connect to CONDUCTOR_TEST_DATABASE_URL");
+        admin
+            .execute(format!("CREATE DATABASE \"{database}\"").as_str())
+            .await
+            .expect("create a database for this test");
+        admin.close().await.expect("close the admin connection");
         Some(
             PostgresRepository::connect(&DatabaseConfig {
-                url,
+                url: with_database(&server_url, &database),
                 max_connections: 4,
                 run_migrations: true,
             })
             .await
-            .expect("connect to CONDUCTOR_TEST_DATABASE_URL"),
+            .expect("connect to the test database and apply the migrations"),
         )
+    }
+
+    /// The server URL with its database name replaced.
+    fn with_database(url: &str, database: &str) -> String {
+        let (base, query) = match url.split_once('?') {
+            Some((base, query)) => (base, Some(query)),
+            None => (url, None),
+        };
+        let authority_start = base.find("://").map_or(0, |index| index + 3);
+        let path_start = base[authority_start..]
+            .find('/')
+            .map_or(base.len(), |index| authority_start + index);
+        let mut out = format!("{}/{database}", &base[..path_start]);
+        if let Some(query) = query {
+            out.push('?');
+            out.push_str(query);
+        }
+        out
+    }
+
+    fn assert_close(actual: Option<DateTime<Utc>>, expected: DateTime<Utc>, what: &str) {
+        let actual = actual.unwrap_or_else(|| panic!("{what} is not set"));
+        // Postgres keeps microseconds; chrono keeps nanoseconds.
+        assert!(
+            (actual - expected).abs() < ChronoDuration::milliseconds(1),
+            "{what}: {actual} is not {expected}"
+        );
     }
 
     fn new_item() -> WorkItem {
@@ -1614,7 +1664,6 @@ mod tests {
     #[tokio::test]
     async fn postgres_work_item_writes_are_versioned_and_conditional() {
         let Some(repository) = repository().await else {
-            eprintln!("CONDUCTOR_TEST_DATABASE_URL unset; skipping Postgres test");
             return;
         };
         let item = new_item();
@@ -1700,6 +1749,177 @@ mod tests {
         );
         let after = repository.get_work_item(item.id).await.unwrap().unwrap();
         assert_eq!(after.version, claimed.version + 1);
+    }
+
+    /// Every migration applies to an empty database through the same path
+    /// Conductor uses at startup, and the database records each one as
+    /// applied with the checksum of the file in this tree.
+    #[tokio::test]
+    async fn migrations_apply_to_an_empty_database() {
+        let Some(repository) = repository().await else {
+            return;
+        };
+        let migrator = Migrator::new(migrations_path().as_path())
+            .await
+            .expect("resolve migrations");
+        let expected: Vec<(i64, String, Vec<u8>)> = migrator
+            .iter()
+            .map(|migration| {
+                (
+                    migration.version,
+                    migration.description.to_string(),
+                    migration.checksum.to_vec(),
+                )
+            })
+            .collect();
+        let rows = sqlx::query(
+            "SELECT version, description, checksum, success FROM _sqlx_migrations ORDER BY version",
+        )
+        .fetch_all(&repository.pool)
+        .await
+        .expect("read _sqlx_migrations");
+        let mut applied = Vec::new();
+        for row in rows {
+            let version: i64 = row.get("version");
+            let description: String = row.get("description");
+            let success: bool = row.get("success");
+            assert!(
+                success,
+                "migration {version:04} {description} did not succeed"
+            );
+            eprintln!("applied {version:04} {description}");
+            applied.push((version, description, row.get::<Vec<u8>, _>("checksum")));
+        }
+        assert_eq!(applied, expected, "applied migrations differ from the tree");
+        eprintln!(
+            "{} migrations applied cleanly to an empty database",
+            applied.len()
+        );
+    }
+
+    /// Reads and claims return what was stored: listing, lookup by id and
+    /// by dedupe key, and both claim paths with the claim lease they set.
+    #[tokio::test]
+    async fn postgres_work_items_round_trip() {
+        let Some(repository) = repository().await else {
+            return;
+        };
+        let now = now_for_test();
+        let fixture = |priority: i32, approved: bool, scheduled_for: DateTime<Utc>| {
+            let mut item = new_item();
+            item.priority = priority;
+            item.execution_approved = approved;
+            item.scheduled_for = Some(scheduled_for);
+            item
+        };
+        // Due and approved: the only item the scheduled claim may take.
+        let due = fixture(50, true, now - ChronoDuration::minutes(1));
+        // Approved but not yet due.
+        let later = fixture(90, true, now + ChronoDuration::hours(1));
+        // Due but not approved.
+        let unapproved = fixture(10, false, now - ChronoDuration::minutes(2));
+        for stored in [&due, &later, &unapproved] {
+            repository.upsert_work_item(stored).await.expect("insert");
+        }
+
+        let listed: Vec<Uuid> = repository
+            .list_work_items()
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(listed, vec![later.id, due.id, unapproved.id]);
+
+        let fetched = repository
+            .get_work_item(due.id)
+            .await
+            .expect("get")
+            .expect("stored item is found by id");
+        assert_eq!(fetched.dedupe_key, due.dedupe_key);
+        assert_eq!(fetched.title, due.title);
+        assert_eq!(fetched.priority, 50);
+        assert!(
+            repository
+                .get_work_item(Uuid::new_v4())
+                .await
+                .expect("get unknown")
+                .is_none()
+        );
+
+        let key = due.dedupe_key.clone().expect("fixture has a dedupe key");
+        let found = repository
+            .find_work_item_by_dedupe_key(&format!("  {key} "))
+            .await
+            .expect("find")
+            .expect("stored item is found by its trimmed dedupe key");
+        assert_eq!(found.id, due.id);
+        for missing in ["pg-concurrency:missing", "   "] {
+            assert!(
+                repository
+                    .find_work_item_by_dedupe_key(missing)
+                    .await
+                    .expect("find missing")
+                    .is_none(),
+                "{missing:?} must not match"
+            );
+        }
+
+        let ttl = 60;
+        let lease_end = now + ChronoDuration::seconds(ttl as i64);
+        let claimed = repository
+            .claim_scheduled_work_items(now, "pg-test", 4, ttl)
+            .await
+            .expect("claim scheduled");
+        assert_eq!(
+            claimed.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![due.id]
+        );
+        assert_eq!(claimed[0].claimed_by.as_deref(), Some("pg-test"));
+        assert_close(
+            claimed[0].claim_expires_at,
+            lease_end,
+            "scheduled claim lease",
+        );
+        assert!(
+            repository
+                .claim_scheduled_work_items(now, "pg-test", 4, ttl)
+                .await
+                .expect("claim scheduled again")
+                .is_empty(),
+            "a held lease must not be claimed again"
+        );
+
+        let direct = repository
+            .claim_work_item_for_execution(later.id, now, "pg-test", ttl, false, 4)
+            .await
+            .expect("claim for execution")
+            .expect("a scheduled item without a lease is claimed");
+        assert_eq!(direct.id, later.id);
+        assert_close(direct.claim_expires_at, lease_end, "execution claim lease");
+        assert!(
+            repository
+                .claim_work_item_for_execution(later.id, now, "pg-test", ttl, false, 4)
+                .await
+                .expect("claim for execution again")
+                .is_none(),
+            "a held lease must not be claimed again"
+        );
+    }
+
+    #[test]
+    fn test_database_url_keeps_the_server_and_options() {
+        assert_eq!(
+            with_database(
+                "postgres://u:p@127.0.0.1:5432/conductor?sslmode=disable",
+                "t1"
+            ),
+            "postgres://u:p@127.0.0.1:5432/t1?sslmode=disable"
+        );
+        assert_eq!(
+            with_database("postgres://u:p@localhost", "t2"),
+            "postgres://u:p@localhost/t2"
+        );
     }
 
     fn now_for_test() -> DateTime<Utc> {

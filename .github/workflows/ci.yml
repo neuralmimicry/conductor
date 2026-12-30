@@ -15,6 +15,9 @@ jobs:
   rust:
     name: Rust (${{ matrix.runner_arch }})
     runs-on: ${{ fromJSON(matrix.runs_on) }}
+    env:
+      # The database tests fail instead of skipping when no server is set up.
+      CONDUCTOR_TEST_DATABASE_REQUIRED: '1'
     strategy:
       fail-fast: false
       matrix:
@@ -26,6 +29,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Prepare the job's private container runtime with the pinned Postgres image
+        # Also removes this repository's job roots orphaned by earlier jobs.
+        # The image comes from the runner's image store; only the first job
+        # on a host pulls it.
+        run: bash scripts/ci-podman.sh --prepare --image "$(bash scripts/ci-postgres.sh image)"
 
       - name: Prepare the pinned release verification runtime
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
@@ -85,5 +94,19 @@ jobs:
       - name: Check build
         run: cargo check --locked --all-targets
 
+      - name: Start the disposable Postgres server for the database tests
+        timeout-minutes: 5
+        run: bash scripts/ci-postgres.sh start
+
       - name: Run tests
         run: cargo test --locked
+
+      - name: Show the migrations applied to an empty database
+        run: >-
+          cargo test --locked --lib
+          storage::postgres::tests::migrations_apply_to_an_empty_database
+          -- --exact --nocapture
+
+      - name: Remove the job's database and private container runtime
+        if: ${{ always() && env.CONDUCTOR_PODMAN_ROOT != '' }}
+        run: bash scripts/ci-podman.sh --cleanup
