@@ -4,9 +4,22 @@ on:
   workflow_call:
   pull_request:
   push:
+    # Other branches are checked by their pull request. Main keeps its own run
+    # although Release also calls this workflow, for two reasons. When several
+    # merges arrive together, GitHub cancels a Release run that is still
+    # waiting, and that commit would never be checked. And Conductor's
+    # production gate reads the latest run of ci.yml on main, which does not
+    # include runs that Release calls.
+    branches: [main]
 
 permissions:
   contents: read
+
+# A new push to a pull request replaces its older run. Any other run, also one
+# that Release calls, has a group of its own, so it is never cancelled here.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
