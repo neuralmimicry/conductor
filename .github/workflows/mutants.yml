@@ -1,0 +1,105 @@
+name: Mutation testing
+
+# cargo-mutants on demand, with the same disposable Postgres server as CI so
+# the database-backed tests take part. Choose the mutants by the lines a git
+# range changed, by a name regex, or both; a whole-crate run is not offered.
+on:
+  workflow_dispatch:
+    inputs:
+      in_diff:
+        description: Git range whose changed lines are mutated, for example BASE...HEAD
+        required: false
+        default: ''
+      name_regex:
+        description: Only mutants whose names match this regex
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_MUTANTS_VERSION: 27.1.0
+
+jobs:
+  mutants:
+    name: cargo-mutants (X64)
+    runs-on: [self-hosted, Linux, X64]
+    env:
+      CONDUCTOR_TEST_DATABASE_REQUIRED: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare the job's private container runtime with the pinned Postgres image
+        run: bash scripts/ci-podman.sh --prepare --image "$(bash scripts/ci-postgres.sh image)"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-mutants
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="${RUNNER_TOOL_CACHE:?}/cargo-mutants/${CARGO_MUTANTS_VERSION}"
+          if [[ ! -x "$root/bin/cargo-mutants" ]]; then
+            cargo install --locked --root "$root" "cargo-mutants@${CARGO_MUTANTS_VERSION}"
+          fi
+          echo "$root/bin" >>"$GITHUB_PATH"
+
+      - name: Select the mutants
+        shell: bash
+        env:
+          IN_DIFF: ${{ inputs.in_diff }}
+          NAME_REGEX: ${{ inputs.name_regex }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -n "$IN_DIFF" ]]; then
+            if [[ ! "$IN_DIFF" =~ ^[0-9A-Za-z._/^~-]+\.\.\.?[0-9A-Za-z._/^~-]+$ ]]; then
+              echo "::error::in_diff must be a git range such as BASE...HEAD" >&2
+              exit 1
+            fi
+            git diff "$IN_DIFF" >"$RUNNER_TEMP/mutants.diff"
+            args+=(--in-diff "$RUNNER_TEMP/mutants.diff")
+          fi
+          if [[ -n "$NAME_REGEX" ]]; then args+=(--re "$NAME_REGEX"); fi
+          if ((${#args[@]} == 0)); then
+            echo "::error::give in_diff, name_regex or both" >&2
+            exit 1
+          fi
+          printf '%s\n' "${args[@]}" >"$RUNNER_TEMP/mutants.args"
+          cargo mutants --list "${args[@]}" | tee "$RUNNER_TEMP/mutants.list"
+          echo "$(wc -l <"$RUNNER_TEMP/mutants.list") mutants selected"
+
+      - name: Start the disposable Postgres server for the database tests
+        timeout-minutes: 5
+        run: bash scripts/ci-postgres.sh start
+
+      - name: Run cargo-mutants
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t args <"$RUNNER_TEMP/mutants.args"
+          # The mutated copies build under RUNNER_TEMP, not a RAM-backed /tmp.
+          TMPDIR="$RUNNER_TEMP" nice -n 19 cargo mutants "${args[@]}" \
+            --jobs 1 --no-shuffle --cargo-arg=--locked --output "$RUNNER_TEMP"
+
+      - name: Upload the outcomes
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-out
+          path: ${{ runner.temp }}/mutants.out
+          if-no-files-found: warn
+
+      - name: Remove the job's database and private container runtime
+        if: ${{ always() && env.CONDUCTOR_PODMAN_ROOT != '' }}
+        run: bash scripts/ci-podman.sh --cleanup
