@@ -42,6 +42,9 @@ pub struct MemoryRepository {
     events: RwLock<Vec<ConductorEvent>>,
     maintenance_observations: RwLock<HashMap<String, MaintenanceObservation>>,
     research_projects: RwLock<HashMap<Uuid, ResearchProject>>,
+    challenges: RwLock<HashMap<Uuid, crate::challenges::Challenge>>,
+    challenger_scores: RwLock<Vec<crate::challenge_analysis::ScoreRecord>>,
+    parameter_fits: RwLock<Vec<crate::challenge_analysis::ParameterFit>>,
     claim_guard: Mutex<()>,
 }
 
@@ -521,6 +524,133 @@ impl ConductorRepository for MemoryRepository {
                 ..execution.clone()
             })
             .collect())
+    }
+
+    async fn find_work_execution_by_refiner_job(
+        &self,
+        refiner_job_id: &str,
+    ) -> Result<Option<WorkExecution>> {
+        Ok(self
+            .executions
+            .read()
+            .await
+            .values()
+            .filter(|execution| execution.refiner_job_id.as_deref() == Some(refiner_job_id))
+            .max_by_key(|execution| execution.updated_at)
+            .cloned())
+    }
+
+    async fn insert_challenge(
+        &self,
+        challenge: &crate::challenges::Challenge,
+    ) -> Result<crate::challenges::ChallengeInsert> {
+        use crate::challenges::ChallengeInsert;
+        let mut challenges = self.challenges.write().await;
+        Ok(match challenges.get(&challenge.id) {
+            Some(existing) if existing.body_sha256 == challenge.body_sha256 => {
+                ChallengeInsert::Duplicate(existing.clone())
+            }
+            Some(existing) => ChallengeInsert::Conflict(existing.clone()),
+            None => {
+                challenges.insert(challenge.id, challenge.clone());
+                ChallengeInsert::Inserted(challenge.clone())
+            }
+        })
+    }
+
+    async fn get_challenge(&self, id: Uuid) -> Result<Option<crate::challenges::Challenge>> {
+        Ok(self.challenges.read().await.get(&id).cloned())
+    }
+
+    async fn list_challenges(
+        &self,
+        filter: &crate::challenges::ChallengeFilter,
+    ) -> Result<Vec<crate::challenges::Challenge>> {
+        let mut challenges = self
+            .challenges
+            .read()
+            .await
+            .values()
+            .filter(|challenge| filter.matches(challenge))
+            .cloned()
+            .collect::<Vec<_>>();
+        challenges.sort_by(|left, right| {
+            right
+                .created_at
+                .cmp(&left.created_at)
+                .then(right.id.cmp(&left.id))
+        });
+        challenges.truncate(filter.limit());
+        Ok(challenges)
+    }
+
+    async fn record_challenge_outcome(
+        &self,
+        id: Uuid,
+        update: &crate::challenges::OutcomeUpdate,
+        recorded_by: &str,
+    ) -> Result<crate::challenges::OutcomeWrite> {
+        use crate::challenges::OutcomeWrite;
+        let mut challenges = self.challenges.write().await;
+        let Some(challenge) = challenges.get_mut(&id) else {
+            return Ok(OutcomeWrite::NotFound);
+        };
+        if challenge.outcome.is_some() && !update.overwrite {
+            return Ok(OutcomeWrite::AlreadySet(challenge.clone()));
+        }
+        crate::challenges::apply_outcome(challenge, update, recorded_by);
+        Ok(OutcomeWrite::Written(challenge.clone()))
+    }
+
+    async fn insert_challenger_score(
+        &self,
+        record: &crate::challenge_analysis::ScoreRecord,
+    ) -> Result<()> {
+        self.challenger_scores.write().await.push(record.clone());
+        Ok(())
+    }
+
+    async fn latest_challenger_score(
+        &self,
+        challenger_id: &str,
+    ) -> Result<Option<crate::challenge_analysis::ScoreRecord>> {
+        Ok(self
+            .challenger_scores
+            .read()
+            .await
+            .iter()
+            .filter(|record| record.challenger_id == challenger_id)
+            .max_by_key(|record| record.computed_at)
+            .cloned())
+    }
+
+    async fn insert_parameter_fit(
+        &self,
+        fit: &crate::challenge_analysis::ParameterFit,
+    ) -> Result<()> {
+        self.parameter_fits.write().await.push(fit.clone());
+        Ok(())
+    }
+
+    async fn list_parameter_fits(
+        &self,
+        parameter: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::challenge_analysis::ParameterFit>> {
+        let mut fits = self
+            .parameter_fits
+            .read()
+            .await
+            .iter()
+            .filter(|fit| fit.parameter == parameter)
+            .cloned()
+            .collect::<Vec<_>>();
+        // Newest first; rows written in the same run keep insertion order
+        // reversed.
+        fits.reverse();
+        fits.sort_by(|left, right| right.fitted_at.cmp(&left.fitted_at));
+        fits.truncate(limit);
+        Ok(fits)
     }
 
     async fn insert_improvement_cycle(&self, cycle: &ImprovementCycle) -> Result<()> {

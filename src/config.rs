@@ -94,6 +94,12 @@ pub struct SecurityConfig {
     /// items for a human (`POST /api/v1/work-items`), never approve, change
     /// or execute them, and never read anything.  See `IntakeToken`.
     pub intake_tokens: Vec<IntakeToken>,
+    /// Customers identities (the session `user`, for example a service
+    /// account's name) that may use only the challenge ledger
+    /// (`/api/v1/challenges...`) at whatever level Customers grants them.
+    /// Every other route refuses them with 403, so a service that records
+    /// challenges cannot also read the estate or file work.
+    pub challenge_ledger_only_principals: Vec<String>,
 }
 
 /// A bearer token that may only create unapproved, held work items whose
@@ -320,6 +326,15 @@ pub struct PlanningConfig {
     pub max_repositories: usize,
     pub max_findings: usize,
     pub max_trends: usize,
+    /// How often the challenge-ledger analysis may refit its decision
+    /// parameters.  A run refits only when outcomes changed since the last
+    /// fit.  Zero disables the scheduled run (the API can still run it).
+    pub challenge_analysis_interval_seconds: u64,
+    /// Recorders (`recorded_by`, for example `customers:svc_x`) whose
+    /// challenges the decision-parameter fits may use besides Conductor's
+    /// own.  Empty by default: challenges posted through the API are scored
+    /// per challenger but never move t* or V.
+    pub challenge_analysis_included_sources: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -597,6 +612,7 @@ impl Default for SecurityConfig {
             customers_timeout_seconds: 5,
             insecure_allow_unauthenticated: false,
             intake_tokens: Vec::new(),
+            challenge_ledger_only_principals: Vec::new(),
         }
     }
 }
@@ -783,6 +799,9 @@ impl Default for PlanningConfig {
             max_repositories: 24,
             max_findings: 24,
             max_trends: 24,
+            // Daily, as the owner's programme specifies.
+            challenge_analysis_interval_seconds: 86_400,
+            challenge_analysis_included_sources: Vec::new(),
         }
     }
 }
@@ -916,6 +935,8 @@ impl ConductorConfig {
     }
 
     pub fn normalize(&mut self) -> Result<()> {
+        normalize_unique_strings(&mut self.security.challenge_ledger_only_principals);
+        normalize_unique_strings(&mut self.planning.challenge_analysis_included_sources);
         if self.server.bind_addr.trim().is_empty() {
             return Err(anyhow!("server.bind_addr must not be empty"));
         }

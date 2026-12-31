@@ -38,8 +38,14 @@ impl PostgresRepository {
             .with_context(|| "failed to connect to postgres")?;
 
         if config.run_migrations {
-            Migrator::new(migrations_path().as_path())
-                .await?
+            let mut migrator = Migrator::new(migrations_path().as_path()).await?;
+            // A database migrated by a newer release stays usable by this
+            // one, so rolling back is an image change, not a schema edit.
+            // That holds while each migration keeps the previous release
+            // working (0018 only adds tables), which migration review must
+            // check; scripts/check-migrations.sh checks version order.
+            migrator.set_ignore_missing(true);
+            migrator
                 .run(&pool)
                 .await
                 .with_context(|| "failed to run migrations")?;
@@ -940,6 +946,232 @@ impl ConductorRepository for PostgresRepository {
         rows.into_iter().map(map_work_execution).collect()
     }
 
+    async fn find_work_execution_by_refiner_job(
+        &self,
+        refiner_job_id: &str,
+    ) -> Result<Option<WorkExecution>> {
+        let row = sqlx::query(
+            "SELECT * FROM work_executions WHERE refiner_job_id = $1 ORDER BY updated_at DESC LIMIT 1",
+        )
+        .bind(refiner_job_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(map_work_execution).transpose()
+    }
+
+    async fn insert_challenge(
+        &self,
+        challenge: &crate::challenges::Challenge,
+    ) -> Result<crate::challenges::ChallengeInsert> {
+        use crate::challenges::ChallengeInsert;
+        let inserted = sqlx::query(
+            r#"
+            INSERT INTO challenges (
+                id, subject_kind, subject_ref, challenger_id, challenger_version, claim,
+                verdict, evidence, cost, body_sha256, recorded_by, created_at, recorded_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            ON CONFLICT (id) DO NOTHING
+            RETURNING id
+            "#,
+        )
+        .bind(challenge.id)
+        .bind(&challenge.subject_kind)
+        .bind(&challenge.subject_ref)
+        .bind(&challenge.challenger_id)
+        .bind(&challenge.challenger_version)
+        .bind(&challenge.claim)
+        .bind(challenge.verdict.as_str())
+        .bind(Json(challenge.evidence.clone()))
+        .bind(Json(challenge.cost.clone()))
+        .bind(&challenge.body_sha256)
+        .bind(&challenge.recorded_by)
+        .bind(challenge.created_at)
+        .bind(challenge.recorded_at)
+        .fetch_optional(&self.pool)
+        .await?;
+        if inserted.is_some() {
+            return Ok(ChallengeInsert::Inserted(challenge.clone()));
+        }
+        let existing = self
+            .get_challenge(challenge.id)
+            .await?
+            .context("challenge id conflicted but the stored row is missing")?;
+        Ok(if existing.body_sha256 == challenge.body_sha256 {
+            ChallengeInsert::Duplicate(existing)
+        } else {
+            ChallengeInsert::Conflict(existing)
+        })
+    }
+
+    async fn get_challenge(&self, id: Uuid) -> Result<Option<crate::challenges::Challenge>> {
+        let row = sqlx::query("SELECT * FROM challenges WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.map(map_challenge).transpose()
+    }
+
+    async fn list_challenges(
+        &self,
+        filter: &crate::challenges::ChallengeFilter,
+    ) -> Result<Vec<crate::challenges::Challenge>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM challenges
+            WHERE ($1::text IS NULL OR subject_kind = $1)
+              AND ($2::text IS NULL OR subject_ref = $2)
+              AND ($3::text IS NULL OR challenger_id = $3)
+              AND ($4::timestamptz IS NULL OR created_at >= $4)
+              AND (NOT $5 OR outcome IS NULL)
+            ORDER BY created_at DESC, id DESC
+            LIMIT $6
+            "#,
+        )
+        .bind(filter.subject_kind.as_deref())
+        .bind(filter.subject_ref.as_deref())
+        .bind(filter.challenger_id.as_deref())
+        .bind(filter.since)
+        .bind(filter.open)
+        .bind(filter.limit() as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(map_challenge).collect()
+    }
+
+    async fn record_challenge_outcome(
+        &self,
+        id: Uuid,
+        update: &crate::challenges::OutcomeUpdate,
+        recorded_by: &str,
+    ) -> Result<crate::challenges::OutcomeWrite> {
+        use crate::challenges::OutcomeWrite;
+        let row = sqlx::query(
+            r#"
+            UPDATE challenges SET
+                outcome = $2,
+                outcome_detail = $3,
+                outcome_source = $4,
+                outcome_at = $5,
+                outcome_recorded_by = $6
+            WHERE id = $1 AND (outcome IS NULL OR $7)
+            RETURNING *
+            "#,
+        )
+        .bind(id)
+        .bind(update.outcome.as_str())
+        .bind(update.outcome_detail.as_deref())
+        .bind(&update.outcome_source)
+        .bind(update.outcome_at.unwrap_or_else(crate::models::now_utc))
+        .bind(recorded_by)
+        .bind(update.overwrite)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some(row) = row {
+            return Ok(OutcomeWrite::Written(map_challenge(row)?));
+        }
+        Ok(match self.get_challenge(id).await? {
+            Some(existing) => OutcomeWrite::AlreadySet(existing),
+            None => OutcomeWrite::NotFound,
+        })
+    }
+
+    async fn insert_challenger_score(
+        &self,
+        record: &crate::challenge_analysis::ScoreRecord,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO challenger_scores (
+                id, computed_at, challenger_id, window_start, window_end,
+                rights, previous_rights, payload
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            "#,
+        )
+        .bind(record.id)
+        .bind(record.computed_at)
+        .bind(&record.challenger_id)
+        .bind(record.window_start)
+        .bind(record.window_end)
+        .bind(record.rights.as_str())
+        .bind(record.previous_rights.map(|rights| rights.as_str()))
+        .bind(Json(&record.payload))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn latest_challenger_score(
+        &self,
+        challenger_id: &str,
+    ) -> Result<Option<crate::challenge_analysis::ScoreRecord>> {
+        let row = sqlx::query(
+            r#"
+            SELECT * FROM challenger_scores
+            WHERE challenger_id = $1
+            ORDER BY computed_at DESC, id DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(challenger_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(map_challenger_score).transpose()
+    }
+
+    async fn insert_parameter_fit(
+        &self,
+        fit: &crate::challenge_analysis::ParameterFit,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO decision_parameter_fits (
+                id, parameter, fitted_at, source, window_start, window_end,
+                sample_size, estimate, interval_low, interval_high, applied,
+                previous_value, payload
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            "#,
+        )
+        .bind(fit.id)
+        .bind(&fit.parameter)
+        .bind(fit.fitted_at)
+        .bind(fit.source.as_str())
+        .bind(fit.window_start)
+        .bind(fit.window_end)
+        .bind(fit.sample_size)
+        .bind(fit.estimate)
+        .bind(fit.interval_low)
+        .bind(fit.interval_high)
+        .bind(fit.applied)
+        .bind(fit.previous_value)
+        .bind(Json(&fit.payload))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_parameter_fits(
+        &self,
+        parameter: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::challenge_analysis::ParameterFit>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM decision_parameter_fits
+            WHERE parameter = $1
+            ORDER BY fitted_at DESC, id DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(parameter)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(map_parameter_fit).collect()
+    }
+
     async fn insert_improvement_cycle(&self, cycle: &ImprovementCycle) -> Result<()> {
         sqlx::query(
             r#"
@@ -1545,6 +1777,77 @@ fn map_conductor_event(row: PgRow) -> Result<ConductorEvent> {
         refiner_job_id: row.try_get("refiner_job_id")?,
         created_at: row.try_get("created_at")?,
         payload: row.try_get::<Json<serde_json::Value>, _>("payload")?.0,
+    })
+}
+
+fn map_challenge(row: PgRow) -> Result<crate::challenges::Challenge> {
+    use crate::challenges::{Outcome, Verdict};
+    let verdict: String = row.try_get("verdict")?;
+    let outcome: Option<String> = row.try_get("outcome")?;
+    Ok(crate::challenges::Challenge {
+        id: row.try_get("id")?,
+        subject_kind: row.try_get("subject_kind")?,
+        subject_ref: row.try_get("subject_ref")?,
+        challenger_id: row.try_get("challenger_id")?,
+        challenger_version: row.try_get("challenger_version")?,
+        claim: row.try_get("claim")?,
+        verdict: Verdict::from_db(&verdict)
+            .with_context(|| format!("unknown challenge verdict {verdict}"))?,
+        evidence: row.try_get::<Json<Value>, _>("evidence")?.0,
+        cost: row.try_get::<Json<Value>, _>("cost")?.0,
+        body_sha256: row.try_get("body_sha256")?,
+        recorded_by: row.try_get("recorded_by")?,
+        created_at: row.try_get("created_at")?,
+        recorded_at: row.try_get("recorded_at")?,
+        outcome: outcome
+            .as_deref()
+            .map(|value| {
+                Outcome::from_db(value)
+                    .with_context(|| format!("unknown challenge outcome {value}"))
+            })
+            .transpose()?,
+        outcome_detail: row.try_get("outcome_detail")?,
+        outcome_source: row.try_get("outcome_source")?,
+        outcome_at: row.try_get("outcome_at")?,
+        outcome_recorded_by: row.try_get("outcome_recorded_by")?,
+    })
+}
+
+fn map_challenger_score(row: PgRow) -> Result<crate::challenge_analysis::ScoreRecord> {
+    use crate::challenges::Rights;
+    let rights: String = row.try_get("rights")?;
+    let previous: Option<String> = row.try_get("previous_rights")?;
+    Ok(crate::challenge_analysis::ScoreRecord {
+        id: row.try_get("id")?,
+        computed_at: row.try_get("computed_at")?,
+        challenger_id: row.try_get("challenger_id")?,
+        window_start: row.try_get("window_start")?,
+        window_end: row.try_get("window_end")?,
+        rights: Rights::from_db(&rights).with_context(|| format!("unknown rights {rights}"))?,
+        // A value this image does not know reads as no previous rights.
+        previous_rights: previous.as_deref().and_then(Rights::from_db),
+        payload: row.try_get::<Json<Value>, _>("payload")?.0,
+    })
+}
+
+fn map_parameter_fit(row: PgRow) -> Result<crate::challenge_analysis::ParameterFit> {
+    use crate::challenge_analysis::FitSource;
+    let source: String = row.try_get("source")?;
+    Ok(crate::challenge_analysis::ParameterFit {
+        id: row.try_get("id")?,
+        parameter: row.try_get("parameter")?,
+        fitted_at: row.try_get("fitted_at")?,
+        source: FitSource::from_db(&source)
+            .with_context(|| format!("unknown fit source {source}"))?,
+        window_start: row.try_get("window_start")?,
+        window_end: row.try_get("window_end")?,
+        sample_size: row.try_get("sample_size")?,
+        estimate: row.try_get("estimate")?,
+        interval_low: row.try_get("interval_low")?,
+        interval_high: row.try_get("interval_high")?,
+        applied: row.try_get("applied")?,
+        previous_value: row.try_get("previous_value")?,
+        payload: row.try_get::<Json<Value>, _>("payload")?.0,
     })
 }
 

@@ -178,6 +178,17 @@ impl ConductorService {
         self.authorize_with_token(headers, None, required).await
     }
 
+    /// For the challenge-ledger routes only: also admits the identities in
+    /// `security.challenge_ledger_only_principals`, which every other route
+    /// refuses.
+    pub async fn authorize_ledger(
+        &self,
+        headers: &HeaderMap,
+        required: AccessLevel,
+    ) -> Result<Caller, ApiError> {
+        self.authorize_scoped(headers, None, required, true).await
+    }
+
     /// Authenticates the caller and checks it holds `required`; see
     /// `crate::auth` for the order of the checks.
     pub async fn authorize_with_token(
@@ -185,6 +196,17 @@ impl ConductorService {
         headers: &HeaderMap,
         token_override: Option<&str>,
         required: AccessLevel,
+    ) -> Result<Caller, ApiError> {
+        self.authorize_scoped(headers, token_override, required, false)
+            .await
+    }
+
+    async fn authorize_scoped(
+        &self,
+        headers: &HeaderMap,
+        token_override: Option<&str>,
+        required: AccessLevel,
+        ledger_route: bool,
     ) -> Result<Caller, ApiError> {
         if required == AccessLevel::Observe && self.config.security.allow_dashboard_without_token {
             return Ok(Caller::OpenRead);
@@ -219,6 +241,19 @@ impl ConductorService {
             return Err(ApiError::unauthorized());
         };
         match customers.resolve(&self.http, token).await {
+            Ok(Some(principal))
+                if !ledger_route
+                    && self
+                        .config
+                        .security
+                        .challenge_ledger_only_principals
+                        .iter()
+                        .any(|allowed| *allowed == principal.user) =>
+            {
+                Err(ApiError::forbidden(
+                    "this identity may use only the challenge ledger (/api/v1/challenges)",
+                ))
+            }
             Ok(Some(principal)) => match principal.level {
                 Some(level) if level >= required => Ok(Caller::Customers(principal)),
                 _ => Err(crate::auth::insufficient_scope(
@@ -2718,7 +2753,50 @@ impl ConductorService {
         event.status = Some(cycle.status.as_str().to_string());
         self.publish_event(event);
         record_planning_cycle(true, started.elapsed().as_millis() as u64);
+        // Outcomes Conductor observes itself feed the challenge ledger.
+        match crate::challenges::fill_conductor_outcomes(self.repository.as_ref()).await {
+            Ok(0) => {}
+            Ok(written) => tracing::info!(written, "challenge outcomes recorded"),
+            Err(error) => tracing::warn!(%error, "challenge outcomes not recorded"),
+        }
+        if let Err(error) = self.run_challenge_analysis_if_due().await {
+            tracing::warn!(%error, "challenge analysis not run");
+        }
         Ok(cycle)
+    }
+
+    /// Run the ledger analysis when the configured interval has passed since
+    /// the last fit.  The analysis itself refits only on changed outcomes.
+    async fn run_challenge_analysis_if_due(&self) -> Result<()> {
+        let interval = self.config.planning.challenge_analysis_interval_seconds;
+        if interval == 0 {
+            return Ok(());
+        }
+        let last = self
+            .repository
+            .list_parameter_fits(crate::challenge_analysis::THRESHOLD_PARAMETER, 1)
+            .await?;
+        let due = last.first().is_none_or(|fit| {
+            (now_utc() - fit.fitted_at).num_seconds() >= interval.min(i64::MAX as u64) as i64
+        });
+        if !due {
+            return Ok(());
+        }
+        let report = crate::challenge_analysis::run_challenge_analysis(
+            self.repository.as_ref(),
+            false,
+            &self.config.planning.challenge_analysis_included_sources,
+        )
+        .await?;
+        if report.refitted {
+            tracing::info!(
+                threshold = report.threshold,
+                source = %report.threshold_source,
+                rights_changes = report.rights_changes.len(),
+                "challenge analysis refitted"
+            );
+        }
+        Ok(())
     }
 
     pub async fn run_version_tracking_cycle(&self) -> Result<()> {
@@ -2984,6 +3062,25 @@ impl ConductorService {
                     }
 
                     self.repository.save_work_item(&mut item).await?;
+                    // The review is a challenge of "executing this is worth
+                    // it"; the execution that follows supplies its outcome.
+                    if let Err(error) = crate::challenges::record_approval(
+                        self.repository.as_ref(),
+                        &item,
+                        "gail_review",
+                        effective_approval,
+                        json!({
+                            "confidence": decision.confidence,
+                            "minimum_confidence": self.config.policy.ai_approval_min_confidence,
+                            "reason": decision.reason.clone(),
+                            "policy_verdict": policy.verdict.as_str(),
+                            "risk_level": policy.risk_level.clone(),
+                        }),
+                    )
+                    .await
+                    {
+                        tracing::warn!(%error, item = %item.id, "approval challenge not recorded");
+                    }
                     self.publish_event(event);
                 }
                 Ok(None) => break,
@@ -4611,6 +4708,21 @@ impl ConductorService {
                     now_utc().to_rfc3339()
                 ));
                 self.repository.save_work_item(&mut item).await?;
+                if let Err(error) = crate::challenges::record_approval(
+                    self.repository.as_ref(),
+                    &item,
+                    "automatic",
+                    true,
+                    json!({
+                        "mode": "automatic_execution",
+                        "policy_verdict": policy.verdict.as_str(),
+                        "risk_level": policy.risk_level.clone(),
+                    }),
+                )
+                .await
+                {
+                    tracing::warn!(%error, item = %item.id, "approval challenge not recorded");
+                }
             }
             work_items = self.repository.list_work_items().await?;
         }

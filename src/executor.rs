@@ -868,6 +868,19 @@ async fn dispatch_claimed_work_item_inner(
     });
     item.touch_execution(execution.id, execution.policy.clone());
 
+    // The policy gate is a challenger of "executing this is worth it": a
+    // block refutes the claim, a pass upholds it.  The item's next finished
+    // execution supplies the outcome.
+    if let Err(error) = crate::challenges::record_policy_gate(
+        repository,
+        item,
+        matches!(policy.verdict, PolicyVerdict::Allowed),
+        &execution.policy,
+    )
+    .await
+    {
+        tracing::warn!(%error, item = %item.id, "policy gate challenge not recorded");
+    }
     if !matches!(policy.verdict, PolicyVerdict::Allowed) {
         let message = policy.reasons.join("; ");
         execution.error = Some(message.clone());
