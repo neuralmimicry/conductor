@@ -8,6 +8,7 @@ pub mod config;
 pub mod dashboard;
 pub mod discovery;
 pub mod error;
+pub mod evidence_refuter;
 pub mod executor;
 pub mod failure_cause;
 pub mod findings;

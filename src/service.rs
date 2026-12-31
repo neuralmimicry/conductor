@@ -2765,6 +2765,43 @@ impl ConductorService {
         Ok(cycle)
     }
 
+    /// Re-check the evidence behind newly approved work on a protected
+    /// service and record the verdict (challenge C2(a)).  Advisory: it runs
+    /// in the background after the approval and never delays or blocks it.
+    fn spawn_evidence_refuter(&self, item: &WorkItem) {
+        let protected = item.target_service.as_deref().is_some_and(|target| {
+            self.config
+                .policy
+                .protected_services
+                .iter()
+                .any(|service| service == target)
+        });
+        if !protected {
+            return;
+        }
+        let repository = self.repository.clone();
+        let http = self.http.clone();
+        let config = self.config.clone();
+        let item = item.clone();
+        tokio::spawn(async move {
+            match crate::evidence_refuter::challenge_approved_item(
+                repository.as_ref(),
+                &http,
+                &config.discovery.github,
+                &item,
+            )
+            .await
+            {
+                Ok(verdict) => {
+                    tracing::info!(item = %item.id, verdict = verdict.as_str(), "evidence refuter")
+                }
+                Err(error) => {
+                    tracing::warn!(%error, item = %item.id, "evidence refuter not recorded")
+                }
+            }
+        });
+    }
+
     /// Run the ledger analysis when the configured interval has passed since
     /// the last fit.  The analysis itself refits only on changed outcomes.
     async fn run_challenge_analysis_if_due(&self) -> Result<()> {
@@ -3080,6 +3117,9 @@ impl ConductorService {
                     .await
                     {
                         tracing::warn!(%error, item = %item.id, "approval challenge not recorded");
+                    }
+                    if effective_approval {
+                        self.spawn_evidence_refuter(&item);
                     }
                     self.publish_event(event);
                 }
@@ -4723,6 +4763,7 @@ impl ConductorService {
                 {
                     tracing::warn!(%error, item = %item.id, "approval challenge not recorded");
                 }
+                self.spawn_evidence_refuter(&item);
             }
             work_items = self.repository.list_work_items().await?;
         }

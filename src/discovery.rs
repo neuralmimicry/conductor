@@ -1798,7 +1798,7 @@ const TEST_SCAN_MAX_DEPTH: usize = 6;
 const TEST_SCAN_MAX_ENTRIES: usize = 20_000;
 const TEST_SCAN_MAX_SOURCE_BYTES: u64 = 512 * 1024;
 /// Build output, dependency and VCS directories never prove a test baseline.
-const TEST_SCAN_SKIP_DIRS: &[&str] = &[
+pub(crate) const TEST_SCAN_SKIP_DIRS: &[&str] = &[
     ".git",
     "target",
     "node_modules",
@@ -1814,7 +1814,7 @@ const TEST_SCAN_SKIP_DIRS: &[&str] = &[
     "third_party",
 ];
 /// Commands that show a CI workflow runs a test suite.
-const CI_TEST_COMMANDS: &[&str] = &[
+pub(crate) const CI_TEST_COMMANDS: &[&str] = &[
     "cargo test",
     "cargo nextest",
     "pytest",
@@ -1997,7 +1997,7 @@ fn cmake_registers_tests(text: &str) -> bool {
         || text.contains("gtest_discover_tests")
 }
 
-fn is_test_runner_config(name: &str) -> bool {
+pub(crate) fn is_test_runner_config(name: &str) -> bool {
     matches!(
         name,
         "pytest.ini" | "conftest.py" | "tox.ini" | "noxfile.py" | "karma.conf.js"
@@ -2013,7 +2013,7 @@ fn is_test_runner_config(name: &str) -> bool {
 }
 
 /// Classify a file name that is a test by convention.
-fn test_file_kind(name: &str) -> Option<&'static str> {
+pub(crate) fn test_file_kind(name: &str) -> Option<&'static str> {
     if name.ends_with("_test.go") {
         return Some("go_test_file");
     }
