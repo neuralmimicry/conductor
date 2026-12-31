@@ -919,6 +919,27 @@ impl ConductorRepository for PostgresRepository {
         rows.into_iter().map(map_work_execution).collect()
     }
 
+    async fn list_refiner_version_trials(
+        &self,
+        refiner_version: &str,
+    ) -> Result<Vec<WorkExecution>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, work_item_id, target_service, delivery_stage, rollout_strategy, status,
+                   refiner_job_id, policy, error, started_at, updated_at, finished_at,
+                   '{}'::jsonb AS request_payload,
+                   '{}'::jsonb AS latest_payload,
+                   '{}'::jsonb AS verification
+            FROM work_executions
+            WHERE policy #>> '{dispatch_context,refiner_version}' = $1
+            "#,
+        )
+        .bind(refiner_version)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(map_work_execution).collect()
+    }
+
     async fn insert_improvement_cycle(&self, cycle: &ImprovementCycle) -> Result<()> {
         sqlx::query(
             r#"
@@ -1924,5 +1945,77 @@ mod tests {
 
     fn now_for_test() -> DateTime<Utc> {
         crate::models::now_utc()
+    }
+
+    /// The breaker reads only the executions of one Refiner build, and never
+    /// their large payloads.
+    #[tokio::test]
+    async fn refiner_version_trials_are_scoped_and_carry_no_payload() {
+        let Some(repository) = repository().await else {
+            return;
+        };
+        let item = new_item();
+        repository.upsert_work_item(&item).await.expect("insert");
+        let execution = |policy: serde_json::Value| WorkExecution {
+            status: ExecutionStatus::Failure,
+            policy,
+            request_payload: json!({"prompt": "large"}),
+            latest_payload: json!({"status": "error"}),
+            verification: json!({"checks": ["one"]}),
+            error: Some("refiner_unreachable".to_string()),
+            finished_at: Some(now_for_test()),
+            ..WorkExecution::new(
+                item.id,
+                None,
+                DeliveryStage::Development,
+                RolloutStrategy::default(),
+            )
+        };
+        let dispatched_to =
+            |version: &str| execution(json!({"dispatch_context": {"refiner_version": version}}));
+        let trial = dispatched_to("version:2.0");
+        for stored in [
+            &trial,
+            &dispatched_to("version:1.0"),
+            &execution(json!({})),
+            &execution(json!({"dispatch_context": {"refiner_version": null}})),
+        ] {
+            repository
+                .upsert_work_execution(stored)
+                .await
+                .expect("insert execution");
+        }
+
+        let trials = repository
+            .list_refiner_version_trials("version:2.0")
+            .await
+            .expect("list trials");
+        assert_eq!(
+            trials.iter().map(|found| found.id).collect::<Vec<_>>(),
+            vec![trial.id]
+        );
+        let found = &trials[0];
+        assert_eq!(found.status, trial.status);
+        assert_eq!(found.policy, trial.policy);
+        assert_eq!(found.error, trial.error);
+        assert_close(
+            found.finished_at,
+            trial.finished_at.expect("fixture has finished"),
+            "finished_at",
+        );
+        for payload in [
+            &found.request_payload,
+            &found.latest_payload,
+            &found.verification,
+        ] {
+            assert_eq!(payload, &json!({}));
+        }
+        assert!(
+            repository
+                .list_refiner_version_trials("version:3.0")
+                .await
+                .expect("list trials of an unknown build")
+                .is_empty()
+        );
     }
 }

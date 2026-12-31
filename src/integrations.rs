@@ -869,8 +869,9 @@ async fn probe_refiner(
         .await?
         .ok_or_else(|| anyhow!("no Refiner base URL available"))?;
     refiner_client.login_if_configured().await?;
-    let (health, capabilities, orchestration) = tokio::join!(
+    let (health, version, capabilities, orchestration) = tokio::join!(
         refiner_client.get_health(),
+        async { refiner_client.get_version().await.ok() },
         async { refiner_client.get_capabilities().await.ok() },
         async { refiner_client.get_ai_orchestration(8).await.ok() },
     );
@@ -880,6 +881,9 @@ async fn probe_refiner(
         summary: "Refiner control-room API retrieved".to_string(),
         metrics: json!({
             "health": health,
+            // The running build's identity (commit, build number), which
+            // outcome attribution keys on.
+            "version": version,
             "capabilities": capabilities,
             "ai_orchestration": orchestration,
         }),

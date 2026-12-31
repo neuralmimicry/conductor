@@ -92,6 +92,11 @@ impl RefinerClient {
         self.get_json("/api/health").await
     }
 
+    /// The running build: version, build number, commit and its source.
+    pub async fn get_version(&self) -> Result<Value> {
+        self.get_json("/api/version").await
+    }
+
     pub async fn get_capabilities(&self) -> Result<Value> {
         self.get_json("/api/capabilities").await
     }

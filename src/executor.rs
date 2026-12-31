@@ -398,11 +398,15 @@ pub async fn run_execution_cycle(
         );
     }
 
+    let slots = refiner_breaker_slots(repository, config, event_callback).await?;
+    if slots == 0 {
+        return Ok(executed);
+    }
     let work_items = repository
         .claim_scheduled_work_items(
             crate::models::now_utc(),
             execution_instance_id(config),
-            config.execution.max_concurrent_executions,
+            slots,
             config.execution.claim_ttl_seconds,
         )
         .await?;
@@ -410,6 +414,71 @@ pub async fn run_execution_cycle(
         executed.push(dispatch_claimed_work_item(repository, config, item, event_callback).await?);
     }
     Ok(executed)
+}
+
+/// How many execution slots the Refiner breaker lets this cycle use (see
+/// [`crate::breaker`]).  A cycle that uses none emits
+/// `execution.cycle.held` with the posterior it decided on.
+async fn refiner_breaker_slots(
+    repository: &dyn ConductorRepository,
+    config: &ConductorConfig,
+    event_callback: Option<&ExecutionEventCallback>,
+) -> Result<usize> {
+    let capacity = config.execution.max_concurrent_executions;
+    if capacity == 0 {
+        return Ok(0);
+    }
+    let services = repository.list_service_snapshots().await?;
+    let executions = match crate::breaker::refiner_version(&services) {
+        Some(version) => repository.list_refiner_version_trials(&version).await?,
+        None => Vec::new(),
+    };
+    let assessment = crate::breaker::assess_refiner(
+        &services,
+        &executions,
+        crate::breaker::BOOTSTRAP_THRESHOLD,
+        crate::breaker::BOOTSTRAP_THRESHOLD_SOURCE,
+    );
+    let slots = assessment.slots_to_use(
+        crate::models::now_utc(),
+        (0..capacity).map(|_| crate::breaker::uniform()),
+    );
+    if slots == 0 {
+        emit_event(
+            event_callback,
+            ConductorEvent::new(
+                "execution.cycle.held",
+                format!(
+                    "execution cycle held: Refiner {} caused {} of {} recent dispatches to fail (P(worth dispatching) {:.4})",
+                    assessment.version.as_deref().unwrap_or("unknown"),
+                    assessment.failed,
+                    assessment.failed + assessment.handled,
+                    assessment.probability_worth_dispatching
+                ),
+                serde_json::to_value(&assessment).unwrap_or_else(|_| json!({})),
+            ),
+        );
+    }
+    Ok(slots)
+}
+
+/// Record what the execution was dispatched against, so outcomes can be
+/// attributed to the component version that produced them.
+fn record_dispatch_context(execution: &mut WorkExecution, services: &[ServiceSnapshot]) {
+    let context = json!({
+        "refiner_version": crate::breaker::refiner_version(services),
+    });
+    match execution.policy.as_object_mut() {
+        Some(policy) => {
+            policy.insert("dispatch_context".to_string(), context);
+        }
+        None => {
+            execution.policy = json!({
+                "policy": execution.policy.clone(),
+                "dispatch_context": context,
+            });
+        }
+    }
 }
 
 pub async fn execute_specific_work_item(
@@ -790,6 +859,7 @@ async fn dispatch_claimed_work_item_inner(
         )
     });
     execution.policy = policy_value_with_github_actions(&policy, github_actions.as_ref());
+    record_dispatch_context(&mut execution, &services);
     execution.latest_payload = json!({
         "safety": {
             "contract": safety_contract.clone(),
