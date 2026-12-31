@@ -1900,6 +1900,13 @@ where
 }
 
 /// Blocking part of the shared-storage probe.  Runs on a probe thread.
+/// Whether the probed file system is read-only although the configuration
+/// expects it to be writable. Takes the `filesystem` part of the probe metrics.
+pub(crate) fn unexpectedly_read_only(filesystem: &Value) -> bool {
+    let flag = |name| filesystem.get(name).and_then(Value::as_bool) == Some(true);
+    flag("read_only") && !flag("read_only_expected")
+}
+
 fn inspect_shared_storage(
     mount_path: &Path,
     expected_subdirectories: Vec<String>,
@@ -1975,6 +1982,7 @@ fn inspect_shared_storage(
                 "inode_available": filesystem.inode_available,
                 "inode_usage_ratio": inode_usage_ratio,
                 "read_only": filesystem.read_only,
+                "read_only_expected": read_only_expected,
                 "mount_source": mount_info.as_ref().map(|info| info.source.clone()),
                 "mount_target": mount_info.as_ref().map(|info| info.target.clone()),
                 "fs_type": mount_info.as_ref().map(|info| info.fs_type.clone()),
@@ -2905,6 +2913,7 @@ mod tests {
         let mount = tempfile::tempdir().expect("tempdir");
         let mut config = ConductorConfig::default();
         config.integrations.shared_storage.mount_path = Some(mount.path().to_path_buf());
+        config.integrations.shared_storage.read_only_expected = true;
         let mut service = sample_refiner_service("http://127.0.0.1:9".to_string());
         service.service_key = "shared-storage".to_string();
         let probe = probe_service(&build_http_client(2).unwrap(), &config, &service)
@@ -2914,6 +2923,7 @@ mod tests {
             probe.metrics["mount_path"].as_str(),
             Some(mount.path().display().to_string().as_str())
         );
+        assert_eq!(probe.metrics["filesystem"]["read_only_expected"], true);
         assert!(
             probe.metrics["filesystem"]["bytes_total"]
                 .as_u64()

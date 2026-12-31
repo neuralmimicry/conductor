@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::integrations::unexpectedly_read_only;
 use crate::models::{
     MetricTrend, ServiceMetricSample, ServiceSnapshot, ServiceTrendSummary, now_utc,
 };
@@ -454,10 +455,7 @@ fn shared_storage_metrics(service: &ServiceSnapshot) -> Map<String, Value> {
         .get("inode_usage_ratio")
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
-    let read_only = filesystem
-        .get("read_only")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let read_only = unexpectedly_read_only(&filesystem);
     let expected_subdirectories = root
         .get("expected_subdirectories")
         .and_then(Value::as_array)
@@ -684,7 +682,7 @@ mod tests {
 
     #[test]
     fn collects_shared_storage_pressure_metrics() {
-        let service = ServiceSnapshot {
+        let mut service = ServiceSnapshot {
             service_key: "shared-storage".to_string(),
             display_name: "Shared Storage".to_string(),
             kind: "storage".to_string(),
@@ -720,14 +718,22 @@ mod tests {
             updated_at: now_utc(),
         };
 
-        let metrics = collect_metric_samples(uuid::Uuid::new_v4(), &[service]);
-        let payload = metrics
-            .first()
-            .and_then(|sample| sample.metrics.get("storage_usage_pressure"))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
+        let sample = |service: &ServiceSnapshot, name: &str| {
+            collect_metric_samples(uuid::Uuid::new_v4(), std::slice::from_ref(service))
+                .first()
+                .and_then(|sample| sample.metrics.get(name))
+                .and_then(Value::as_f64)
+        };
+        assert_eq!(sample(&service, "storage_usage_pressure"), Some(0.87));
 
-        assert!(payload >= 0.87);
+        // A read-only mount counts as full pressure only when it should be writable.
+        service.probe["metrics"]["missing_subdirectories"] = json!([]);
+        service.probe["metrics"]["filesystem"]["read_only"] = json!(true);
+        assert_eq!(sample(&service, "read_only_severity"), Some(1.0));
+        assert_eq!(sample(&service, "pressure_score"), Some(1.0));
+        service.probe["metrics"]["filesystem"]["read_only_expected"] = json!(true);
+        assert_eq!(sample(&service, "read_only_severity"), Some(0.0));
+        assert_eq!(sample(&service, "pressure_score"), Some(0.87));
     }
 
     #[test]
