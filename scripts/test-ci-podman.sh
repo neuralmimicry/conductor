@@ -27,6 +27,10 @@ if [[ "$3" == "$CONDUCTOR_CI_IMAGE_STORE" ]]; then
   exit
 fi
 [[ "$3" == "$CONDUCTOR_PODMAN_ROOT/storage" && "$5" == "$CONDUCTOR_PODMAN_ROOT/runroot" ]]
+# Every call, the reset included, uses the network folder of this root only.
+[[ "$CONTAINERS_CONF_OVERRIDE" == "$CONDUCTOR_PODMAN_ROOT/containers.conf" ]]
+grep -qxF "network_config_dir = \"$CONDUCTOR_PODMAN_ROOT/networks\"" "$CONTAINERS_CONF_OVERRIDE"
+[[ "$(stat -c %a "$CONDUCTOR_PODMAN_ROOT/networks")" == 700 ]]
 runroot="$5"
 shift 5
 if [[ "$1" == --storage-opt ]]; then

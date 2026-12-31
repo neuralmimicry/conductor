@@ -67,6 +67,9 @@ remove_root() (
   export CONTAINERS_STORAGE_CONF="$root/storage.conf"
   export XDG_RUNTIME_DIR="$root/runtime"
   export REGISTRY_AUTH_FILE="$root/auth.json"
+  export CONTAINERS_CONF_OVERRIDE="$root/containers.conf"
+  # A root left by an older version of this script has no settings yet.
+  write_podman_settings "$root"
   while IFS= read -r name; do
     if [[ "$name" == conductor-ci-pg-* ]]; then
       echo "removing container ${name}"
@@ -76,6 +79,19 @@ remove_root() (
   "$self" system reset --force
   rm -rf -- "$root"
 )
+
+# Podman settings for the job root ROOT. Network definitions do not follow
+# --root: rootless Podman keeps them in one folder under ~/.config for all
+# jobs of the runner user, and the "system reset" of one job then deletes the
+# networks of a job that is still running. Each root gets its own folder.
+write_podman_settings() {
+  mkdir -p "$1/networks"
+  chmod 700 "$1/networks"
+  cat >"$1/containers.conf" <<EOF
+[network]
+network_config_dir = "$1/networks"
+EOF
+}
 
 # Remove job roots this script created whose runner job has gone. Roots
 # without this script's marker belong to other repositories' CI (they share
@@ -195,6 +211,7 @@ graphroot = "${task_root}/storage"
 [storage.options.overlay]
 mount_program = "/usr/bin/fuse-overlayfs"
 EOF
+    write_podman_settings "$task_root"
     if ((${#images[@]})); then
       printf '%s\n' "$image_store" >"${task_root}/image-store"
     fi
@@ -202,9 +219,10 @@ EOF
     export XDG_RUNTIME_DIR="${task_root}/runtime"
     export CONTAINERS_STORAGE_CONF="${task_root}/storage.conf"
     export REGISTRY_AUTH_FILE="${task_root}/auth.json"
+    export CONTAINERS_CONF_OVERRIDE="${task_root}/containers.conf"
     export CONDUCTOR_PODMAN_ROOT="${task_root}"
-    printf 'XDG_RUNTIME_DIR=%s\nCONTAINERS_STORAGE_CONF=%s\nREGISTRY_AUTH_FILE=%s\nCONDUCTOR_PODMAN_ROOT=%s\n' \
-      "$XDG_RUNTIME_DIR" "$CONTAINERS_STORAGE_CONF" "$REGISTRY_AUTH_FILE" "$CONDUCTOR_PODMAN_ROOT" >>"$GITHUB_ENV"
+    printf 'XDG_RUNTIME_DIR=%s\nCONTAINERS_STORAGE_CONF=%s\nREGISTRY_AUTH_FILE=%s\nCONTAINERS_CONF_OVERRIDE=%s\nCONDUCTOR_PODMAN_ROOT=%s\n' \
+      "$XDG_RUNTIME_DIR" "$CONTAINERS_STORAGE_CONF" "$REGISTRY_AUTH_FILE" "$CONTAINERS_CONF_OVERRIDE" "$CONDUCTOR_PODMAN_ROOT" >>"$GITHUB_ENV"
     printf 'CONTAINER_RUNTIME=%s\nCONTAINER_RUNTIME_ARGS=\n' "$self" >>"$GITHUB_ENV"
     "$0" info --format '{{.Store.RunRoot}}'
     exit
@@ -213,6 +231,7 @@ esac
 : "${CONTAINERS_STORAGE_CONF:?Run --prepare before using Podman}"
 : "${XDG_RUNTIME_DIR:?}"
 : "${CONDUCTOR_PODMAN_ROOT:?}"
+export CONTAINERS_CONF_OVERRIDE="${CONDUCTOR_PODMAN_ROOT}/containers.conf"
 if [[ "${1:-}" == --cleanup ]]; then
   is_job_root_path "$CONDUCTOR_PODMAN_ROOT"
   [[ -d "$CONDUCTOR_PODMAN_ROOT" && ! -L "$CONDUCTOR_PODMAN_ROOT" ]]
