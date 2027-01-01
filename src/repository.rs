@@ -14,7 +14,7 @@ use crate::models::{
 pub const WORK_ITEM_WRITE_ATTEMPTS: usize = 8;
 
 #[async_trait]
-pub trait ConductorRepository: Send + Sync {
+pub trait ConductorRepository: crate::agent_runs::AgentRunStore + Send + Sync {
     async fn list_service_snapshots(&self) -> anyhow::Result<Vec<ServiceSnapshot>>;
     async fn replace_service_snapshots(&self, services: &[ServiceSnapshot]) -> anyhow::Result<()>;
     async fn list_repository_snapshots(&self) -> anyhow::Result<Vec<RepositorySnapshot>>;

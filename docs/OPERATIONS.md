@@ -63,6 +63,22 @@ A `conductor:use` caller is held to the intake rules below, without a prefix or 
 
 Items filed by an intake token or a `conductor:use` caller are **never approved automatically**: neither the automatic-execution path (`policy.require_admin_approval: false`) nor the AI approval loop picks them up. A `conductor:control` caller (or the admin token) approves them with `PATCH /api/v1/work-items/{id}`.
 
+### Agent runs
+
+A program that runs agents reports them to Conductor. Names, kinds, sizes and times only: the contract `docs/schemas/agent-events.v1.schema.json` has no field for a text, a command or a path, and a report with an unknown field is refused as a whole.
+
+| Route | Needs |
+|---|---|
+| `GET /api/v1/agents`, `GET /api/v1/agents/stream`, `GET /api/v1/agent-runs`, `GET /api/v1/agent-runs/{id}`, `GET /api/v1/agent-runs/{id}/events` | `observe` |
+| `POST /api/v1/agent-runs`, `POST /api/v1/agent-runs/{id}/events`, `POST /api/v1/agent-runs/{id}/finish` | `use`; a run takes reports only from the identity that opened it |
+| `POST /api/v1/agent-runs/{id}/stop`, `POST /api/v1/agent-runs/stop-all` | `control` |
+
+- The stream takes its token from the `Authorization` header only.
+- A stop is a request: the answer to the sender's next report carries `stop_requested: true`, and the sender ends its agents. Only a run opened with `stoppable: true` can be asked.
+- Repeated reports are safe: an event counts once, by its `event_id`.
+- Give each reporting program its own identity and list it in `security.agent_report_only_principals`. It can then do nothing else in Conductor.
+- `accepted` in the score means that an independent check upheld the result, or that the outcome in the challenge ledger is good. An agent cannot check its own task.
+
 ### Work-item intake tokens
 
 A service that only needs to file work items for a human (for example the AMES discovery loop filing hardware-in-the-loop windows) gets an intake token instead of the admin token:

@@ -74,6 +74,10 @@ The main loops are:
   - Runs them in a scratch checkout of the commit Refiner produced (local objects first, then a shallow fetch from the reported remote), records the validated commit, and fails closed when no commit identity is available.
 - `src/service.rs`
   - Orchestration layer for repository access, auth behavior, DORA-aware summary generation, traceability-link persistence, Refiner/Tracey/Atlassian lifecycle operations, estate traceability graph assembly, and background loops.
+- `src/agent_runs.rs`, `src/agent_api.rs`
+  - Records which agents are at work, on which step, and who sent a message to whom (contract: `docs/schemas/agent-events.v1.schema.json`), and streams it: a snapshot first, then every change.
+  - Holds names, kinds, sizes and times. There is no field and no column for the text of a message, a command, a path or a tool result, and unknown fields are refused.
+  - Shows work and never starts it: work items stay the only queue, and no report approves, schedules or changes one.
 - `src/app.rs`
   - Axum routes for dashboard, task graph, per-work-item traceability, estate traceability graph, Atlassian-linked external-reference management, and execution/admin API.
 - `src/storage/postgres.rs`
@@ -96,6 +100,8 @@ Conductor stores eleven primary entities:
 - `conductor_events`
 
 The `traceability_links` table extends that audit trail across Jira, Confluence, Refiner build/workspace/requirements records, Tracey runtime and rollback signals, Continuum-backed fleet and per-agent state, incidents, compromise posture, deep-dive state, and rollout records without conflating live topology with queued work.
+
+Agent runs have four tables of their own (migration `0019_agent_runs.sql`, additive): `agent_runs`, `agent_run_agents`, `agent_run_tasks` and `agent_events`. A run carries a `revision` that rises by one with every stored batch; the stream sends absolute values with it, so a reader notices a missed change. Runs are removed `storage.agent_run_retention_days` after their last change.
 
 Work items use optimistic concurrency (migration `0016_work_item_version.sql`). Every write bumps `work_items.version`. `ConductorRepository::save_work_item` writes only against the version the caller read; when another writer committed first, it re-reads the row and merges three-way against the copy's original read (`WorkItem::merge_concurrent_update`):
 
