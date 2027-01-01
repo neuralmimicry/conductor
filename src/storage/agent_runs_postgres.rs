@@ -13,8 +13,8 @@ use crate::{
     agent_runs::{
         AgentEvent, AgentRun, AgentRunStore, AgentState, ArtifactKind, Changed, CheckMethod,
         EventKind, LedgerEntry, MessageKind, OpenRun, RecordEvents, Role, Route, RunAgent, RunMode,
-        RunState, RunTask, RunView, SNAPSHOT_MAX_EVENTS, SNAPSHOT_MAX_RUNS, SNAPSHOT_SILENT_HOURS,
-        SNAPSHOT_WINDOW_SECONDS, Score, Step, StoredEvent, TaskState, ToolOutcome,
+        RunState, RunTask, RunView, SNAPSHOT_ENDED_SECONDS, SNAPSHOT_MAX_EVENTS, SNAPSHOT_MAX_RUNS,
+        SNAPSHOT_SILENT_HOURS, Score, SnapshotWindow, Step, StoredEvent, TaskState, ToolOutcome,
     },
     challenges::{Outcome, Verdict},
 };
@@ -571,8 +571,12 @@ impl AgentRunStore for PostgresRepository {
         .collect()
     }
 
-    async fn agent_snapshot(&self, now: DateTime<Utc>) -> Result<Vec<RunView>> {
-        let window = now - Duration::seconds(SNAPSHOT_WINDOW_SECONDS);
+    async fn agent_snapshot(
+        &self,
+        now: DateTime<Utc>,
+        window: SnapshotWindow,
+    ) -> Result<Vec<RunView>> {
+        let window = window.start(now);
         let mut tx = self.pool.begin().await?;
         // One point in time for all the tables below.
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -584,7 +588,7 @@ impl AgentRunStore for PostgresRepository {
              ORDER BY updated_at DESC, run_id DESC LIMIT $3",
         )
         .bind(now - Duration::hours(SNAPSHOT_SILENT_HOURS))
-        .bind(window)
+        .bind(now - Duration::seconds(SNAPSHOT_ENDED_SECONDS))
         .bind(SNAPSHOT_MAX_RUNS as i64)
         .fetch_all(&mut *tx)
         .await?
@@ -1034,14 +1038,33 @@ mod tests {
                 .map(|view| view.run.run_id)
                 .collect::<Vec<Uuid>>()
         };
-        let views = store.agent_snapshot(at(now)).await.expect("snapshot");
+        let quarter = SnapshotWindow::QuarterHour;
+        let views = store
+            .agent_snapshot(at(now), quarter)
+            .await
+            .expect("snapshot");
         // Not the run that has been silent for more than a day.
         assert_eq!(ids(&views), vec![ended.run_id, live.run_id]);
         // The window, and the one tool that is still running since before it.
-        assert_eq!(views[1].events, vec![running, recent]);
+        assert_eq!(views[1].events, vec![running.clone(), recent.clone()]);
         assert_eq!(views[1].agents[0].steps, 1);
-        let later = store.agent_snapshot(at(now + 1_000)).await.expect("later");
-        assert_eq!(ids(&later), vec![live.run_id], "the ended run has gone");
+        let later = at(now + 1_000);
+        let views = store.agent_snapshot(later, quarter).await.expect("later");
+        assert_eq!(ids(&views), vec![live.run_id], "the ended run has gone");
+        // The recent message has left the quarter, not the hour; the whole
+        // run has everything.
+        assert_eq!(views[0].events, vec![running.clone()]);
+        for (window, events) in [
+            (SnapshotWindow::Hour, vec![running.clone(), recent.clone()]),
+            (
+                SnapshotWindow::Run,
+                vec![running, done[0].clone(), done[1].clone(), recent],
+            ),
+        ] {
+            let views = store.agent_snapshot(later, window).await.expect("window");
+            assert_eq!(ids(&views), vec![live.run_id], "{window:?}");
+            assert_eq!(views[0].events, events, "{window:?}");
+        }
 
         // An ended run takes no events, until its own sender opens it again.
         let refused = store

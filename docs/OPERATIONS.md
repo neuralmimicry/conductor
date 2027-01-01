@@ -74,6 +74,7 @@ A program that runs agents reports them to Conductor. Names, kinds, sizes and ti
 | `POST /api/v1/agent-runs/{id}/stop`, `POST /api/v1/agent-runs/stop-all` | `control` |
 
 - The stream takes its token from the `Authorization` header only. While it is open the right to read is checked again every `customers_cache_ttl_seconds`; a right that was withdrawn ends it.
+- `?window=15min` (default), `1h` or `run` on the first two routes sets the time that the snapshot covers. It holds the newest 10,000 events of a run and says when older ones were left out.
 - A stop is a request: the answer to the sender's next report carries `stop_requested: true`, and the sender ends its agents. Only a run opened with `stoppable: true` can be asked.
 - Repeated reports are safe: an event counts once, by its `event_id`. Reports may arrive out of order: a task report older than what is known is stored and does not change the state of the task.
 - A report is taken or refused as a whole. 400 and 409 mean that one of its events is wrong or cannot be applied; the same report would be refused again, so the sender halves it until that event stands alone and leaves it out. 410 means that the run has ended.

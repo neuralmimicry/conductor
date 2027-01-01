@@ -11,8 +11,9 @@ use super::memory::MemoryRepository;
 use crate::{
     agent_runs::{
         AgentEvent, AgentRun, AgentRunStore, Changed, EventKind, LedgerEntry, OpenRun,
-        RecordEvents, Route, RunState, RunTask, RunView, SNAPSHOT_MAX_EVENTS, SNAPSHOT_MAX_RUNS,
-        SNAPSHOT_SILENT_HOURS, SNAPSHOT_WINDOW_SECONDS, Score, StoredEvent,
+        RecordEvents, Route, RunState, RunTask, RunView, SNAPSHOT_ENDED_SECONDS,
+        SNAPSHOT_MAX_EVENTS, SNAPSHOT_MAX_RUNS, SNAPSHOT_SILENT_HOURS, Score, SnapshotWindow,
+        StoredEvent,
     },
     challenges::Challenge,
 };
@@ -233,16 +234,21 @@ impl AgentRunStore for MemoryRepository {
             .collect())
     }
 
-    async fn agent_snapshot(&self, now: DateTime<Utc>) -> Result<Vec<RunView>> {
+    async fn agent_snapshot(
+        &self,
+        now: DateTime<Utc>,
+        window: SnapshotWindow,
+    ) -> Result<Vec<RunView>> {
         let challenges = self.challenges.read().await;
         let store = self.agent_runs.read().await;
-        let window = now - Duration::seconds(SNAPSHOT_WINDOW_SECONDS);
+        let window = window.start(now);
+        let just_ended = now - Duration::seconds(SNAPSHOT_ENDED_SECONDS);
         let silent = now - Duration::hours(SNAPSHOT_SILENT_HOURS);
         let mut shown: Vec<&StoredRun> = store
             .runs
             .values()
             .filter(|stored| match stored.run.ended_at {
-                Some(ended) => ended >= window,
+                Some(ended) => ended >= just_ended,
                 None => stored.run.updated_at >= silent,
             })
             .collect();

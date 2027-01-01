@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::{
     agent_runs::{
         AgentRun, EventReport, NewAgentRun, OpenRun, RecordEvents, RunView, SNAPSHOT_SCHEMA,
-        SNAPSHOT_WINDOW_SECONDS,
+        SnapshotWindow,
     },
     auth::Caller,
     error::{ApiError, ApiResult},
@@ -228,22 +228,38 @@ async fn stop_run(
     }
 }
 
-async fn snapshot_value(service: &ConductorService) -> anyhow::Result<Value> {
+#[derive(Debug, Default, Deserialize)]
+struct SnapshotQuery {
+    window: Option<SnapshotWindow>,
+}
+
+impl SnapshotQuery {
+    fn window(&self) -> SnapshotWindow {
+        self.window.unwrap_or(SnapshotWindow::QuarterHour)
+    }
+}
+
+async fn snapshot_value(
+    service: &ConductorService,
+    window: SnapshotWindow,
+) -> anyhow::Result<Value> {
     let now = now_utc();
     Ok(json!({
         "schema": SNAPSHOT_SCHEMA,
         "at": now,
-        "window_seconds": SNAPSHOT_WINDOW_SECONDS,
-        "runs": service.repository.agent_snapshot(now).await?,
+        "window": window,
+        "window_seconds": window.seconds(),
+        "runs": service.repository.agent_snapshot(now, window).await?,
     }))
 }
 
 async fn snapshot(
     State(service): State<ConductorService>,
     headers: HeaderMap,
+    Query(query): Query<SnapshotQuery>,
 ) -> ApiResult<Json<Value>> {
     service.authorize_read(&headers).await?;
-    Ok(Json(snapshot_value(&service).await?))
+    Ok(Json(snapshot_value(&service, query.window()).await?))
 }
 
 /// Server-sent events: one `snapshot`, then an `update` for every change.
@@ -253,12 +269,14 @@ async fn snapshot(
 async fn stream_agents(
     State(service): State<ConductorService>,
     headers: HeaderMap,
+    Query(query): Query<SnapshotQuery>,
 ) -> ApiResult<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>> {
     service.authorize_read(&headers).await?;
     // Listen first, read second: a change stored in between arrives twice
     // (the reader skips it by its revision) but is never lost.
     let receiver = service.agent_feed.updates.subscribe();
     let shutdown = service.subscribe_shutdown();
+    let window = query.window();
     // As often as a right is asked for anew on the other routes.
     let period = Duration::from_secs(service.config.security.customers_cache_ttl_seconds.max(1));
     let mut recheck = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -266,12 +284,12 @@ async fn stream_agents(
     let access = (headers, recheck);
     let stream = stream::unfold(
         (service, receiver, shutdown, access, true),
-        |(service, mut receiver, mut shutdown, mut access, mut behind)| async move {
+        move |(service, mut receiver, mut shutdown, mut access, mut behind)| async move {
             loop {
                 if behind {
                     // Whatever is waiting is part of the snapshot.
                     receiver = receiver.resubscribe();
-                    match snapshot_value(&service).await {
+                    match snapshot_value(&service, window).await {
                         Ok(value) => {
                             let event = Event::default().event("snapshot").data(value.to_string());
                             return Some((Ok(event), (service, receiver, shutdown, access, false)));
@@ -809,6 +827,22 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_reader_chooses_the_time_that_the_snapshot_covers() {
+        let (app, _service) = app().await;
+        for (uri, status, window, seconds) in [
+            ("/api/v1/agents", 200, json!("15min"), json!(900)),
+            ("/api/v1/agents?window=1h", 200, json!("1h"), json!(3600)),
+            ("/api/v1/agents?window=run", 200, json!("run"), Value::Null),
+            ("/api/v1/agents?window=ever", 400, Value::Null, Value::Null),
+        ] {
+            let (answered, body) = send(&app, "GET", uri, Some("viewer.observe"), None).await;
+            assert_eq!(answered.as_u16(), status, "{uri}");
+            assert_eq!(body["window"], window, "{uri}");
+            assert_eq!(body["window_seconds"], seconds, "{uri}");
+        }
     }
 
     #[tokio::test]

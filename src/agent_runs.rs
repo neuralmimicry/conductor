@@ -31,12 +31,13 @@ pub const MAX_AGENTS_PER_RUN: usize = 256;
 pub const MAX_TASKS_PER_RUN: usize = 2_000;
 /// How far a sender's clock may run ahead of Conductor's.
 const MAX_CLOCK_LEAD_SECONDS: i64 = 300;
-/// What the live page shows: the steps of the last quarter of an hour.
-pub const SNAPSHOT_WINDOW_SECONDS: i64 = 900;
+/// A run that ended stays on the live page for a quarter of an hour.
+pub const SNAPSHOT_ENDED_SECONDS: i64 = 900;
 /// A run that nobody ended and that has been silent for a day is over.
 pub const SNAPSHOT_SILENT_HOURS: i64 = 24;
 pub const SNAPSHOT_MAX_RUNS: usize = 20;
-pub const SNAPSHOT_MAX_EVENTS: usize = 5_000;
+/// For each run; the newest stay and the view says that it is cut.
+pub const SNAPSHOT_MAX_EVENTS: usize = 10_000;
 
 /// An enum stored and sent as a fixed word.
 macro_rules! word_enum {
@@ -138,6 +139,32 @@ word_enum!(RunMode {
     Replay => "replay",
     Lab => "lab",
 });
+
+word_enum!(
+    /// The time that a snapshot covers.
+    SnapshotWindow {
+        QuarterHour => "15min",
+        Hour => "1h",
+        Run => "run",
+    }
+);
+
+impl SnapshotWindow {
+    /// `None`: the whole run.
+    pub fn seconds(self) -> Option<i64> {
+        match self {
+            Self::QuarterHour => Some(900),
+            Self::Hour => Some(3_600),
+            Self::Run => None,
+        }
+    }
+
+    pub fn start(self, now: DateTime<Utc>) -> DateTime<Utc> {
+        self.seconds().map_or(DateTime::UNIX_EPOCH, |seconds| {
+            now - Duration::seconds(seconds)
+        })
+    }
+}
 
 impl TaskState {
     /// Who reports one of these is at work on the task.  Any other state can
@@ -924,7 +951,11 @@ pub trait AgentRunStore: Send + Sync {
     ) -> Result<Vec<AgentRun>>;
     /// The open and the just-ended runs, complete, with the events of the
     /// window and every tool call that has not finished.
-    async fn agent_snapshot(&self, now: DateTime<Utc>) -> Result<Vec<RunView>>;
+    async fn agent_snapshot(
+        &self,
+        now: DateTime<Utc>,
+        window: SnapshotWindow,
+    ) -> Result<Vec<RunView>>;
     async fn list_agent_runs(&self, limit: usize) -> Result<Vec<AgentRun>>;
     /// One run, complete but without events.
     async fn agent_run(&self, run_id: Uuid) -> Result<Option<RunView>>;
