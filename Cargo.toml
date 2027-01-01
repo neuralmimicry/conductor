@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Rust-based AI conductor for the NeuralMimicry Continuum stack"
 license = "MIT"
+default-run = "conductor"
 
 [dependencies]
 anyhow = "1"

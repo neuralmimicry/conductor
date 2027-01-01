@@ -30,6 +30,7 @@ pub mod release;
 pub mod repository;
 pub mod reset_rca;
 pub mod service;
+pub mod session_reader;
 pub mod storage;
 pub mod trends;
 pub mod validation;
