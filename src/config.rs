@@ -100,6 +100,11 @@ pub struct SecurityConfig {
     /// Every other route refuses them with 403, so a service that records
     /// challenges cannot also read the estate or file work.
     pub challenge_ledger_only_principals: Vec<String>,
+    /// Customers identities that may only open, report and finish their own
+    /// agent runs (`POST /api/v1/agent-runs...`), and need `use` there.
+    /// Every other route refuses them with 403, so a program that reports
+    /// its agents cannot also read the estate, file work or stop a run.
+    pub agent_report_only_principals: Vec<String>,
 }
 
 /// A bearer token that may only create unapproved, held work items whose
@@ -144,7 +149,18 @@ impl IntakeToken {
 pub struct StorageConfig {
     pub root_dir: PathBuf,
     pub history_retention_days: u64,
+    /// Days an agent run is kept after its last change.  Unset: the same as
+    /// `history_retention_days`.
+    pub agent_run_retention_days: Option<u64>,
     pub maintenance_interval_seconds: u64,
+}
+
+impl StorageConfig {
+    pub fn agent_run_retention_days(&self) -> u64 {
+        self.agent_run_retention_days
+            .unwrap_or(self.history_retention_days)
+            .max(1)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -613,6 +629,7 @@ impl Default for SecurityConfig {
             insecure_allow_unauthenticated: false,
             intake_tokens: Vec::new(),
             challenge_ledger_only_principals: Vec::new(),
+            agent_report_only_principals: Vec::new(),
         }
     }
 }
@@ -622,6 +639,7 @@ impl Default for StorageConfig {
         Self {
             root_dir: PathBuf::from("data"),
             history_retention_days: 14,
+            agent_run_retention_days: None,
             maintenance_interval_seconds: 3600,
         }
     }
@@ -936,6 +954,7 @@ impl ConductorConfig {
 
     pub fn normalize(&mut self) -> Result<()> {
         normalize_unique_strings(&mut self.security.challenge_ledger_only_principals);
+        normalize_unique_strings(&mut self.security.agent_report_only_principals);
         normalize_unique_strings(&mut self.planning.challenge_analysis_included_sources);
         if self.server.bind_addr.trim().is_empty() {
             return Err(anyhow!("server.bind_addr must not be empty"));

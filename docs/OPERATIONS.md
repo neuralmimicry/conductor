@@ -63,6 +63,25 @@ A `conductor:use` caller is held to the intake rules below, without a prefix or 
 
 Items filed by an intake token or a `conductor:use` caller are **never approved automatically**: neither the automatic-execution path (`policy.require_admin_approval: false`) nor the AI approval loop picks them up. A `conductor:control` caller (or the admin token) approves them with `PATCH /api/v1/work-items/{id}`.
 
+### Agent runs
+
+A program that runs agents reports them to Conductor. Names, kinds, sizes and times only: the contract `docs/schemas/agent-events.v1.schema.json` has no field for a text, a command or a path, and a report with an unknown field is refused as a whole.
+
+| Route | Needs |
+|---|---|
+| `GET /api/v1/agents`, `GET /api/v1/agents/stream`, `GET /api/v1/agent-runs`, `GET /api/v1/agent-runs/{id}`, `GET /api/v1/agent-runs/{id}/events` | `observe` |
+| `POST /api/v1/agent-runs`, `POST /api/v1/agent-runs/{id}/events`, `POST /api/v1/agent-runs/{id}/finish` | `use`; a run takes reports only from the identity that opened it |
+| `POST /api/v1/agent-runs/{id}/stop`, `POST /api/v1/agent-runs/stop-all` | `control` |
+
+- The stream takes its token from the `Authorization` header only. While it is open the right to read is checked again every `customers_cache_ttl_seconds`; a right that was withdrawn ends it.
+- A stop is a request: the answer to the sender's next report carries `stop_requested: true`, and the sender ends its agents. Only a run opened with `stoppable: true` can be asked.
+- Repeated reports are safe: an event counts once, by its `event_id`. Reports may arrive out of order: a task report older than what is known is stored and does not change the state of the task.
+- A report is taken or refused as a whole. 400 and 409 mean that one of its events is wrong or cannot be applied; the same report would be refused again, so the sender halves it until that event stands alone and leaves it out. 410 means that the run has ended.
+- Give each reporting program its own identity and list it in `security.agent_report_only_principals`. It can then do nothing else in Conductor.
+- `accepted` in the score means that a check upheld the result, or that the outcome in the challenge ledger is good.
+- The worker of a task is the agent that first reported `working` (or that it waits for an input or a sign-in). That agent's check is refused, and so is every check of a task without a known worker.
+- All events of a run come from one identity, so "an agent cannot check its own task" is only as true as what that identity reports. A check is called independent (`independent: true`) only when it names a challenge in the ledger that is about this task (`subject_kind: agent_task`, `subject_ref: <run_id>/<task_id>`) and that another identity recorded. Any other check is shown as "checked by" the agent that reported it.
+
 ### Work-item intake tokens
 
 A service that only needs to file work items for a human (for example the AMES discovery loop filing hardware-in-the-loop windows) gets an intake token instead of the admin token:

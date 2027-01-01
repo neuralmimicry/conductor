@@ -71,9 +71,18 @@ pub struct ConductorService {
     pub repository: Arc<dyn ConductorRepository>,
     pub http: Client,
     pub events: broadcast::Sender<ConductorEvent>,
+    pub(crate) agent_feed: crate::agent_api::AgentFeed,
     shutdown: watch::Sender<bool>,
     /// Customers `service_access` checks, when `customers_session_url` is set.
     customers_auth: Option<Arc<crate::auth::CustomersSessionValidator>>,
+}
+
+/// Which identities with a confined reach a route admits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RouteScope {
+    General,
+    ChallengeLedger,
+    AgentReport,
 }
 
 const EXTERNAL_SYNC_CONCURRENCY: usize = 8;
@@ -103,6 +112,7 @@ impl ConductorService {
             repository,
             http,
             events,
+            agent_feed: Default::default(),
             shutdown,
             customers_auth,
         }
@@ -186,7 +196,16 @@ impl ConductorService {
         headers: &HeaderMap,
         required: AccessLevel,
     ) -> Result<Caller, ApiError> {
-        self.authorize_scoped(headers, None, required, true).await
+        self.authorize_scoped(headers, None, required, RouteScope::ChallengeLedger)
+            .await
+    }
+
+    /// `conductor:use` for the routes that report agent runs: also admits
+    /// the identities in `security.agent_report_only_principals`, which
+    /// every other route refuses.
+    pub async fn authorize_agent_report(&self, headers: &HeaderMap) -> Result<Caller, ApiError> {
+        self.authorize_scoped(headers, None, AccessLevel::Use, RouteScope::AgentReport)
+            .await
     }
 
     /// Authenticates the caller and checks it holds `required`; see
@@ -197,7 +216,7 @@ impl ConductorService {
         token_override: Option<&str>,
         required: AccessLevel,
     ) -> Result<Caller, ApiError> {
-        self.authorize_scoped(headers, token_override, required, false)
+        self.authorize_scoped(headers, token_override, required, RouteScope::General)
             .await
     }
 
@@ -206,7 +225,7 @@ impl ConductorService {
         headers: &HeaderMap,
         token_override: Option<&str>,
         required: AccessLevel,
-        ledger_route: bool,
+        route: RouteScope,
     ) -> Result<Caller, ApiError> {
         if required == AccessLevel::Observe && self.config.security.allow_dashboard_without_token {
             return Ok(Caller::OpenRead);
@@ -241,26 +260,18 @@ impl ConductorService {
             return Err(ApiError::unauthorized());
         };
         match customers.resolve(&self.http, token).await {
-            Ok(Some(principal))
-                if !ledger_route
-                    && self
-                        .config
-                        .security
-                        .challenge_ledger_only_principals
-                        .iter()
-                        .any(|allowed| *allowed == principal.user) =>
-            {
-                Err(ApiError::forbidden(
-                    "this identity may use only the challenge ledger (/api/v1/challenges)",
-                ))
+            Ok(Some(principal)) => {
+                if let Some(refusal) = self.confined(&principal.user, route) {
+                    return Err(ApiError::forbidden(refusal));
+                }
+                match principal.level {
+                    Some(level) if level >= required => Ok(Caller::Customers(principal)),
+                    _ => Err(crate::auth::insufficient_scope(
+                        customers.service_key(),
+                        required,
+                    )),
+                }
             }
-            Ok(Some(principal)) => match principal.level {
-                Some(level) if level >= required => Ok(Caller::Customers(principal)),
-                _ => Err(crate::auth::insufficient_scope(
-                    customers.service_key(),
-                    required,
-                )),
-            },
             Ok(None) => Err(ApiError::unauthorized()),
             Err(crate::auth::SessionError::Unavailable) => {
                 tracing::warn!("Customers session check unavailable; refusing the request");
@@ -269,6 +280,27 @@ impl ConductorService {
                     "the Customers session check is unavailable",
                 ))
             }
+        }
+    }
+
+    /// Why an identity that is confined to certain routes may not use this
+    /// one.  An identity in both lists may use both sets of routes.
+    fn confined(&self, user: &str, route: RouteScope) -> Option<&'static str> {
+        let security = &self.config.security;
+        let listed = |names: &[String]| names.iter().any(|name| name == user);
+        let ledger = listed(&security.challenge_ledger_only_principals);
+        let report = listed(&security.agent_report_only_principals);
+        if (ledger && route == RouteScope::ChallengeLedger)
+            || (report && route == RouteScope::AgentReport)
+        {
+            return None;
+        }
+        if ledger {
+            Some("this identity may use only the challenge ledger (/api/v1/challenges)")
+        } else if report {
+            Some("this identity may only report its own agent runs (/api/v1/agent-runs)")
+        } else {
+            None
         }
     }
 
@@ -4895,7 +4927,16 @@ impl ConductorService {
     async fn run_history_maintenance(&self) -> Result<()> {
         let retention_days = self.config.storage.history_retention_days.max(1);
         let before = now_utc() - ChronoDuration::days(retention_days as i64);
-        self.repository.prune_history(before).await
+        self.repository.prune_history(before).await?;
+        let run_days = self.config.storage.agent_run_retention_days();
+        let removed = self
+            .repository
+            .prune_agent_runs(now_utc() - ChronoDuration::days(run_days as i64))
+            .await?;
+        if removed > 0 {
+            tracing::info!(removed, run_days, "removed old agent runs");
+        }
+        Ok(())
     }
 
     async fn upsert_self_test_regression_work_item(

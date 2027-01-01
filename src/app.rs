@@ -59,6 +59,7 @@ pub struct EventStreamQuery {
 
 pub fn build_router(service: ConductorService) -> Router {
     Router::new()
+        .merge(crate::agent_api::routes())
         .route("/", get(root))
         .route("/healthz", get(health))
         .route("/metrics", get(metrics))

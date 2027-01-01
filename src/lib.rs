@@ -1,3 +1,5 @@
+pub mod agent_api;
+pub mod agent_runs;
 pub mod app;
 pub mod approvals;
 pub mod auth;

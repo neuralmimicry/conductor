@@ -25,10 +25,15 @@ security:
       token: "${CONDUCTOR_INTAKE_TOKEN_AMES_DISCOVERY}"
       dedupe_key_prefix: "ames-hil:"
       required_tags: [human-only]
+  # Customers identities that may only report their own agent runs (level
+  # `use`); every other route refuses them.
+  # agent_report_only_principals: []
 
 storage:
   root_dir: "data"
   history_retention_days: 14
+  # Days an agent run is kept after its last change; unset: as above.
+  # agent_run_retention_days: 14
   maintenance_interval_seconds: 3600
 
 database:

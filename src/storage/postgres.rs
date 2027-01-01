@@ -24,7 +24,7 @@ use crate::{
 };
 
 pub struct PostgresRepository {
-    pool: Pool<Postgres>,
+    pub(super) pool: Pool<Postgres>,
 }
 
 const EXECUTION_CLAIM_LOCK_KEY: i64 = 4_620_260_001;
@@ -1856,7 +1856,7 @@ fn map_research_project(row: PgRow) -> Result<ResearchProject> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     //! Database-backed checks of the work-item storage contract.
     //!
     //! These run only when `CONDUCTOR_TEST_DATABASE_URL` points at a
@@ -1882,7 +1882,7 @@ mod tests {
 
     const REQUIRED_VARIABLE: &str = "CONDUCTOR_TEST_DATABASE_REQUIRED";
 
-    async fn repository() -> Option<PostgresRepository> {
+    pub(in crate::storage) async fn repository() -> Option<PostgresRepository> {
         let Ok(server_url) = std::env::var("CONDUCTOR_TEST_DATABASE_URL") else {
             assert!(
                 std::env::var_os(REQUIRED_VARIABLE).is_none(),

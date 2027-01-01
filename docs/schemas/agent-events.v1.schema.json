@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://neuralmimicry.ai/schemas/agent-events.v1.schema.json",
+  "title": "Agent run events, version 1",
+  "description": "Body of POST /api/v1/agent-runs/{run_id}/events. Names, kinds, sizes and times only. There is no free-text field, and unknown fields are refused, so the text of a message, a command, a path or a tool result has no place to go.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "events"],
+  "properties": {
+    "schema": { "const": "nm.agent-events/1" },
+    "events": { "type": "array", "minItems": 1, "maxItems": 500, "items": { "$ref": "#/$defs/event" } }
+  },
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+    "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$" },
+    "label": { "description": "Model and tool names.", "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$" },
+    "count": { "type": "integer", "minimum": 0, "maximum": 1000000000000 },
+    "step": { "enum": ["delegate", "search", "exchange", "verify", "merge"] },
+    "base": {
+      "type": "object",
+      "required": ["event_id", "at", "kind", "agent_id"],
+      "properties": {
+        "event_id": { "description": "Chosen by the sender. Sending the same event again changes nothing.", "type": "string", "format": "uuid" },
+        "at": { "type": "string", "format": "date-time" },
+        "kind": { "type": "string" },
+        "agent_id": { "description": "The agent that acted (gen_ai.agent.id).", "$ref": "#/$defs/id" },
+        "task_id": { "$ref": "#/$defs/id" },
+        "step": { "$ref": "#/$defs/step" }
+      }
+    },
+    "event": {
+      "$ref": "#/$defs/base",
+      "unevaluatedProperties": false,
+      "oneOf": [
+        {
+          "title": "agent.created (gen_ai operation create_agent)",
+          "required": ["name"],
+          "properties": {
+            "kind": { "const": "agent.created" },
+            "name": { "$ref": "#/$defs/name" },
+            "role": { "enum": ["coordinator", "planner", "researcher", "executor", "verifier", "merger", "other"] },
+            "parent_agent_id": { "$ref": "#/$defs/id" },
+            "model": { "$ref": "#/$defs/label" }
+          }
+        },
+        {
+          "title": "agent.status",
+          "required": ["agent_state"],
+          "properties": {
+            "kind": { "const": "agent.status" },
+            "agent_state": { "enum": ["working", "idle", "finished", "failed", "canceled"] }
+          }
+        },
+        {
+          "title": "tool.started (gen_ai operation execute_tool)",
+          "required": ["tool", "call_id"],
+          "properties": {
+            "kind": { "const": "tool.started" },
+            "tool": { "$ref": "#/$defs/label" },
+            "call_id": { "$ref": "#/$defs/id" }
+          }
+        },
+        {
+          "title": "tool.finished",
+          "required": ["tool", "call_id", "outcome"],
+          "properties": {
+            "kind": { "const": "tool.finished" },
+            "tool": { "$ref": "#/$defs/label" },
+            "call_id": { "$ref": "#/$defs/id" },
+            "outcome": { "enum": ["ok", "error", "refused", "canceled"] },
+            "duration_ms": { "$ref": "#/$defs/count" }
+          }
+        },
+        {
+          "title": "model.finished (gen_ai operation chat): this agent's own call only, never the sum of nested agents",
+          "properties": {
+            "kind": { "const": "model.finished" },
+            "model": { "$ref": "#/$defs/label" },
+            "input_tokens": { "$ref": "#/$defs/count" },
+            "output_tokens": { "$ref": "#/$defs/count" },
+            "duration_ms": { "$ref": "#/$defs/count" }
+          }
+        },
+        {
+          "title": "message.sent (A2A Message): information, never an approval",
+          "required": ["to_agent_id", "message_kind"],
+          "properties": {
+            "kind": { "const": "message.sent" },
+            "to_agent_id": { "$ref": "#/$defs/id" },
+            "message_kind": { "enum": ["delegation", "message", "result"] },
+            "size_bytes": { "$ref": "#/$defs/count" }
+          }
+        },
+        {
+          "title": "task.status (A2A statusUpdate)",
+          "required": ["task_id", "task_state"],
+          "properties": {
+            "kind": { "const": "task.status" },
+            "task_state": { "enum": ["submitted", "working", "input_required", "auth_required", "completed", "failed", "canceled", "rejected"] }
+          }
+        },
+        {
+          "title": "artifact.recorded (A2A artifactUpdate): digest and size, never the content",
+          "required": ["task_id", "artifact_id", "artifact_kind"],
+          "properties": {
+            "kind": { "const": "artifact.recorded" },
+            "artifact_id": { "$ref": "#/$defs/id" },
+            "artifact_kind": { "enum": ["plan", "findings", "patch", "test_report", "pull_request", "dataset"] },
+            "size_bytes": { "$ref": "#/$defs/count" },
+            "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+          }
+        },
+        {
+          "title": "check.recorded: agent_id is the checker; refused when it worked on the task itself",
+          "required": ["task_id", "verdict", "method"],
+          "properties": {
+            "kind": { "const": "check.recorded" },
+            "verdict": { "enum": ["upheld", "refuted", "inconclusive"] },
+            "method": { "enum": ["program", "lookup", "model"] },
+            "challenge_id": { "type": "string", "format": "uuid" }
+          }
+        }
+      ]
+    }
+  }
+}
