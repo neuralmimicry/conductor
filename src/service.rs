@@ -4752,6 +4752,7 @@ impl ConductorService {
                     // Items filed by an intake token or a conductor:use
                     // caller wait for a conductor:control decision.
                     && !crate::intake::is_held_filer_source(&item.source)
+                    && !crate::approvals::is_held_as_not_proven(item)
             }) {
                 let target_service = original.target_service.as_deref().and_then(|target| {
                     services
@@ -8407,6 +8408,9 @@ fn derive_refiner_rollout_status(job_status: &str, execution: &WorkExecution) ->
     {
         return "verified".to_string();
     }
+    if execution.is_not_proven() {
+        return "not_proven".to_string();
+    }
     if matches!(
         execution.status,
         crate::models::ExecutionStatus::Failure
@@ -8596,6 +8600,7 @@ fn work_item_requires_ai_review(item: &WorkItem) -> bool {
         // Items filed by an intake token or a conductor:use caller are never
         // approved by the AI loop: a conductor:control caller decides.
         && !crate::intake::is_held_filer_source(&item.source)
+        && !crate::approvals::is_held_as_not_proven(item)
         && matches!(
             item.status,
             WorkStatus::Planned | WorkStatus::Scheduled | WorkStatus::OnHold
@@ -11014,12 +11019,40 @@ mod tests {
         server.abort();
     }
 
-    /// One proposed repair after one approval cycle with a reviewer that gives
-    /// `answer`. Returns the item and how often the reviewer was asked.
+    fn proposed_repair(kind: &str, stage: DeliveryStage) -> WorkItem {
+        let mut item = crate::reset_rca::resolution_item(
+            "restart-0001",
+            "node-a",
+            "reset-resolution:restart-0001:0123456789abcdef",
+            &crate::reset_rca::Resolution {
+                title: "Retain bounded diagnostics".to_string(),
+                kind: kind.to_string(),
+                target_service: Some("conductor".to_string()),
+                requirements: "Add bounded persistent diagnostics and a way back".to_string(),
+                acceptance: vec!["Replay test preserves the evidence".to_string()],
+            },
+            Some("conductor".to_string()),
+            "Abrupt outage without a crash dump",
+        )
+        .unwrap();
+        item.delivery_stage = stage;
+        item
+    }
+
     async fn repair_after_approval_cycle(
         answer: &str,
         kind: &str,
         stage: DeliveryStage,
+        configure: impl FnOnce(&mut ConductorConfig),
+    ) -> (WorkItem, usize) {
+        item_after_approval_cycle(proposed_repair(kind, stage), answer, configure).await
+    }
+
+    /// An item after one approval cycle with a reviewer that gives `answer`.
+    /// Returns the item and how often the reviewer was asked.
+    async fn item_after_approval_cycle(
+        item: WorkItem,
+        answer: &str,
         configure: impl FnOnce(&mut ConductorConfig),
     ) -> (WorkItem, usize) {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11059,22 +11092,6 @@ mod tests {
             .replace_service_snapshots(&[target])
             .await
             .unwrap();
-        let mut item = crate::reset_rca::resolution_item(
-            "restart-0001",
-            "node-a",
-            "reset-resolution:restart-0001:0123456789abcdef",
-            &crate::reset_rca::Resolution {
-                title: "Retain bounded diagnostics".to_string(),
-                kind: kind.to_string(),
-                target_service: Some("conductor".to_string()),
-                requirements: "Add bounded persistent diagnostics and a way back".to_string(),
-                acceptance: vec!["Replay test preserves the evidence".to_string()],
-            },
-            Some("conductor".to_string()),
-            "Abrupt outage without a crash dump",
-        )
-        .unwrap();
-        item.delivery_stage = stage;
         repository.upsert_work_item(&item).await.unwrap();
 
         let service = ConductorService::new(
@@ -11146,6 +11163,62 @@ mod tests {
         assert_eq!(item.status, WorkStatus::Scheduled);
         assert!(item.execution_approved);
         assert_eq!(item.approval_metadata["mode"], "automatic_execution");
+    }
+
+    /// A repeated run would end the same way, so neither the automatic
+    /// approval nor the reviewer may start one.  A person may.
+    #[tokio::test]
+    async fn an_item_held_without_proof_waits_for_a_person() {
+        let mut held = proposed_repair("code", DeliveryStage::Development);
+        held.status = WorkStatus::OnHold;
+        held.approval_metadata =
+            json!({"mode": crate::approvals::NOT_PROVEN_MODE, "reason": "no build started"});
+        for approval_required in [true, false] {
+            let configure = |config: &mut ConductorConfig| {
+                config.policy.require_admin_approval = approval_required
+            };
+            for status in [WorkStatus::OnHold, WorkStatus::Planned] {
+                let mut item = held.clone();
+                item.status = status;
+                let (item, asked) = item_after_approval_cycle(item, REVIEW_YES, configure).await;
+                assert_eq!(asked, 0, "{approval_required}");
+                assert_eq!(item.status, status, "{approval_required}");
+                assert!(!item.execution_approved, "{approval_required}");
+            }
+            let mut item = held.clone();
+            item.apply_patch(crate::models::WorkItemPatch {
+                execution_approved: Some(true),
+                ..crate::models::WorkItemPatch::default()
+            });
+            assert!(!crate::approvals::is_held_as_not_proven(&item));
+            if !approval_required {
+                let (item, _) = item_after_approval_cycle(item, REVIEW_YES, configure).await;
+                assert_eq!(item.status, WorkStatus::Scheduled);
+            } else {
+                let (item, asked) = item_after_approval_cycle(item, REVIEW_NO, configure).await;
+                assert_eq!(asked, 0);
+                assert_eq!(item.status, WorkStatus::Scheduled);
+            }
+        }
+    }
+
+    /// Stored as blocked, but not a failed rollout.
+    #[test]
+    fn a_run_without_proof_is_reported_as_not_proven() {
+        let mut execution = WorkExecution::new(
+            uuid::Uuid::new_v4(),
+            None,
+            DeliveryStage::Production,
+            crate::models::RolloutStrategy::Canary,
+        );
+        execution.mark_status(crate::models::ExecutionStatus::Blocked);
+        for (not_proven, word) in [
+            (json!(null), "failed"),
+            (json!("no build started"), "not_proven"),
+        ] {
+            execution.verification = json!({"passed": false, "not_proven": not_proven});
+            assert_eq!(derive_refiner_rollout_status("completed", &execution), word);
+        }
     }
 
     #[tokio::test]

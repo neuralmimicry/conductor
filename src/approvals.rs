@@ -277,6 +277,17 @@ pub fn metadata_verdict(metadata: &Value) -> Option<&str> {
     metadata.get("verdict").and_then(Value::as_str)
 }
 
+/// `approval_metadata.mode` of an item whose last run ended without proof.
+pub const NOT_PROVEN_MODE: &str = "not_proven";
+
+/// Whether only a person may decide about this item: its last run ended
+/// without proof, and another run would end the same way.  An approval by a
+/// person ends this.
+pub fn is_held_as_not_proven(item: &WorkItem) -> bool {
+    !item.execution_approved
+        && item.approval_metadata.get("mode").and_then(Value::as_str) == Some(NOT_PROVEN_MODE)
+}
+
 pub fn metadata_schedule_now(metadata: &Value) -> bool {
     if metadata_verdict(metadata) != Some("approved") {
         return true;

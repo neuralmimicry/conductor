@@ -209,6 +209,19 @@ Important validation controls in `config/conductor.yaml`:
 - `validation.workspace_root` (default `/app/data/validation-workspaces`): writable directory for the per-execution checkout of the commit Refiner produced. Validation runs there, never in the read-only estate mount, and each checkout is removed afterwards.
 
 Independent validation checks out the exact change Refiner reported: the commit from `repo_info.commit_sha` (or the reported or requested work branch) is taken from the estate mount when it is already there, otherwise fetched with `--depth 1` from the reported `repo_url`. Only `https://` remotes and local paths are fetched; `github.com` fetches use `discovery.github.token` (`GITHUB_TOKEN`) through git's environment configuration, so private repositories need that token to have `contents: read`. The report records `validated_commit`, `validated_ref` and `checkout_source`. With `validation.require_success`, validation fails closed when Refiner reported no commit or branch, or when the checkout fails. The Conductor self-test is the one exception: it validates the mounted Conductor checkout itself.
+
+How a Refiner job counts:
+
+| Refiner's answer (`GET /api/jobs/{id}`) | Execution | Work item |
+|---|---|---|
+| `completed`, a pushed change, and at least one workflow run that ended in success | `success`, if the independent validation passes too | stage validated, next stage |
+| `failed`, `cancelled`, `stopped`, a failed stage, or checks that failed | `failure` | bounded retry, and rollback for protected targets, as before |
+| `not_proven`; `completed` although no build started or GitHub gave no successful verdict; in the development stage, `completed` without a change; an ended job in any state that Conductor does not know | `blocked`, `verification.not_proven` holds the reason | on hold, approval used up, stage not validated, no retry, no rollback |
+| `queued`, `running`, `paused` | goes on | the job has not ended, also when it has an end time or an exit code |
+
+An item that is held for lack of proof is not approved by automatic execution or by the AI review, because another run would end the same way. Look at the branch first. Then approve the item to run it again, or set its state yourself.
+
+Refiner reports `not_proven` with an end time and an exit code other than 0, so that an older Conductor reads a failure and never a verified change. `repo_info.github_actions.succeeded` is then empty. `repo_info.base_commit_sha` is set only when a change was pushed.
 - `validation.max_commands`: upper bound on discovered project-native validation commands per execution.
 
 Important Atlassian controls in `config/conductor.yaml`:

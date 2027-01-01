@@ -1390,7 +1390,9 @@ async fn complete_refiner_execution(
     execution.mark_status(ExecutionStatus::Verifying);
     let current_stage = item.delivery_stage;
     let current_rollout = item.rollout_strategy;
-    let mut verification = verify_refiner_result(&terminal);
+    // The development stage produces the change that later stages look at.
+    let needs_change = current_stage == DeliveryStage::Development;
+    let mut verification = verify_refiner_result(&terminal, needs_change);
     if let Some(object) = verification.as_object_mut() {
         object.insert("delivery_stage".to_string(), json!(current_stage.as_str()));
         object.insert(
@@ -1491,7 +1493,9 @@ async fn complete_refiner_execution(
             }
         }
     }
-    if !verification_passed && resume.requires_live_protected_readiness {
+    let not_proven = held_as_not_proven(&verification).filter(|_| !verification_passed);
+    // A change without proof stays on its branch for a person to judge.
+    if !verification_passed && not_proven.is_none() && resume.requires_live_protected_readiness {
         if let Some(commit_sha) = extract_commit_sha(&terminal) {
             rollback = automatic_rollback(
                 &client,
@@ -1666,6 +1670,19 @@ async fn complete_refiner_execution(
                 refiner_job_id
             ));
         }
+    } else if let Some(reason) = not_proven {
+        hold_as_not_proven(item, &mut execution, current_stage, refiner_job_id, &reason);
+        repository.upsert_work_execution(&execution).await?;
+        repository.save_work_item(item).await?;
+        emit_execution_event(
+            event_callback,
+            "execution.verification",
+            format!("Refiner job {} is not proven", refiner_job_id),
+            Some(item),
+            Some(&execution),
+            Some(NOT_PROVEN),
+            verification.clone(),
+        );
     } else {
         let failure_reason = verification
             .get("reasons")
@@ -1708,6 +1725,40 @@ async fn complete_refiner_execution(
     repository.upsert_work_execution(&execution).await?;
     repository.save_work_item(item).await?;
     Ok(execution)
+}
+
+/// End a run that is neither verified nor failed.  The stage is not validated,
+/// the approval is used up, and neither the automatic approval nor the review
+/// takes the item again: a repeated run would end the same way.  A person looks
+/// at the branch, and then approves another run or sets the item's state.
+fn hold_as_not_proven(
+    item: &mut WorkItem,
+    execution: &mut WorkExecution,
+    stage: DeliveryStage,
+    refiner_job_id: &str,
+    reason: &str,
+) {
+    execution.error = Some(format!("not proven: {reason}"));
+    execution.mark_status(ExecutionStatus::Blocked);
+    if operator_interruption(item).is_none() {
+        item.status = WorkStatus::OnHold;
+        item.execution_approved = false;
+        item.approval_metadata = json!({
+            "mode": crate::approvals::NOT_PROVEN_MODE,
+            "reason": reason,
+            "refiner_job_id": refiner_job_id,
+        });
+        item.scheduled_for = None;
+        item.finished_at = None;
+        item.progress_pct = item.pipeline_progress_pct();
+    }
+    item.notes.push(format!(
+        "{} Refiner job {} ended {} without proof: {}. The change stays on its branch. Approve the item to run it again, or set its state after looking at the branch.",
+        crate::models::now_utc().to_rfc3339(),
+        refiner_job_id,
+        stage.as_str(),
+        reason
+    ));
 }
 
 fn safety_contract(
@@ -2053,8 +2104,9 @@ async fn automatic_rollback(
     let actions_passed = detail
         .pointer("/repo_info/github_actions/succeeded")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let verification = verify_refiner_result(&detail);
+        .unwrap_or(false)
+        && unproven_change(&detail).is_none();
+    let verification = verify_refiner_result(&detail, false);
     let verification_passed = verification.get("passed").and_then(Value::as_bool) == Some(true);
     // A successful revert commit and CI run are not sufficient proof that the
     // running service recovered. Probe the same discovered endpoint after the
@@ -2109,7 +2161,7 @@ async fn poll_rollback_job(
             .get("status")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if matches!(status, "completed" | "failed" | "cancelled" | "stopped") {
+        if is_refiner_end_state(status) {
             return Ok(detail);
         }
         if tokio::time::Instant::now() >= deadline {
@@ -3500,7 +3552,7 @@ async fn poll_refiner_job(
         execution.mark_status(match status.as_str() {
             "queued" => ExecutionStatus::Submitted,
             "running" | "paused" => ExecutionStatus::Running,
-            "completed" => ExecutionStatus::Verifying,
+            "completed" | NOT_PROVEN => ExecutionStatus::Verifying,
             "cancelled" | "stopped" => ExecutionStatus::Cancelled,
             "failed" => ExecutionStatus::Failure,
             _ => execution.status,
@@ -3539,10 +3591,7 @@ async fn poll_refiner_job(
             ));
         }
 
-        if matches!(
-            status.as_str(),
-            "completed" | "failed" | "cancelled" | "stopped"
-        ) {
+        if is_refiner_end_state(&status) {
             if needs_terminal_commit_refresh(&detail) {
                 let mut refreshed = detail;
                 for _ in 0..REFINER_TERMINAL_COMMIT_REFRESH_ATTEMPTS {
@@ -3650,11 +3699,11 @@ async fn follow_limit(
 }
 
 /// Seconds a Refiner job ran, if Refiner itself finished it (completed or
-/// failed).  Cancelled and stopped jobs may have been stopped by Conductor
+/// failed, or without proof).  Cancelled and stopped jobs may have been stopped by Conductor
 /// and are not evidence of how long a run takes.
 fn finished_refiner_run_seconds(detail: &Value) -> Option<u64> {
     let status = detail.get("status").and_then(Value::as_str)?;
-    if !matches!(status, "completed" | "failed") {
+    if !matches!(status, "completed" | "failed" | NOT_PROVEN) {
         return None;
     }
     let started = parse_refiner_timestamp(detail.get("started_at")?.as_str()?)?;
@@ -3724,54 +3773,149 @@ fn refiner_ci_in_progress(detail: &Value) -> bool {
     running && pushed && !reported
 }
 
+/// The state of a Refiner job, or of an execution, that ended without an
+/// error and without proof that the change builds.  Neither success nor
+/// failure: nothing was verified, and nothing shows that the work is bad.
+const NOT_PROVEN: &str = "not_proven";
+
+fn is_refiner_end_state(status: &str) -> bool {
+    matches!(
+        status,
+        "completed" | "failed" | "cancelled" | "stopped" | NOT_PROVEN
+    )
+}
+
+/// What Conductor makes of a job's state.
+///
+/// Only the word `completed` means that Refiner finished the work.  A job that
+/// is queued, running or paused has not ended, whatever its other fields say:
+/// Refiner can set an end time and an exit code before it pushes the change and
+/// waits for the builds.  Any other word, or none, never counts as finished
+/// work: once such a job has an end time it has failed, if it shows an error,
+/// or it is not proven.
 fn refiner_effective_status(detail: &Value) -> String {
     let status = detail
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or("unknown")
+        .trim()
         .to_ascii_lowercase();
-    if matches!(
-        status.as_str(),
-        "completed" | "failed" | "cancelled" | "stopped"
-    ) {
+    if is_refiner_end_state(&status) || matches!(status.as_str(), "queued" | "running" | "paused") {
         return status;
     }
-
-    // Refiner can publish terminal metadata before updating its top-level
-    // status. Treat a finished job with a non-zero exit code or failed stage
-    // as failed instead of waiting until the Conductor job timeout.
-    let finished = detail
+    let ended = detail
         .get("finished_at")
-        .is_some_and(|value| value.as_str().is_some_and(|text| !text.trim().is_empty()));
-    if finished {
-        let exit_failed = detail
-            .get("exit_code")
-            .and_then(Value::as_i64)
-            .is_some_and(|code| code != 0);
-        let stage_failed = detail
-            .get("stages")
-            .and_then(Value::as_array)
-            .is_some_and(|stages| {
-                stages.iter().any(|stage| {
-                    stage
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .is_some_and(|stage_status| {
-                            matches!(
-                                stage_status.to_ascii_lowercase().as_str(),
-                                "failed" | "blocked" | "cancelled"
-                            )
-                        })
-                })
-            });
-        return if exit_failed || stage_failed {
-            "failed".to_string()
-        } else {
-            "completed".to_string()
-        };
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.trim().is_empty());
+    if !ended {
+        return status;
     }
+    let exit_failed = detail
+        .get("exit_code")
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0);
+    let stage_failed = detail
+        .get("stages")
+        .and_then(Value::as_array)
+        .is_some_and(|stages| {
+            stages.iter().any(|stage| {
+                stage
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|stage_status| {
+                        matches!(
+                            stage_status.to_ascii_lowercase().as_str(),
+                            "failed" | "blocked" | "cancelled"
+                        )
+                    })
+            })
+        });
+    if exit_failed || stage_failed {
+        "failed"
+    } else {
+        NOT_PROVEN
+    }
+    .to_string()
+}
 
-    status
+/// Whether the job pushed a change: Refiner reports the commit the change is
+/// based on only then, and a build report only for a pushed change.
+fn pushed_a_change(detail: &Value) -> bool {
+    let commit = |key: &str| {
+        detail
+            .get("repo_info")
+            .and_then(|repo| repo.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    detail
+        .pointer("/repo_info/github_actions")
+        .is_some_and(|report| !report.is_null())
+        || commit("commit_sha")
+            .zip(commit("base_commit_sha"))
+            .is_some_and(|(commit, base)| commit != base)
+}
+
+/// Why GitHub has not proven the change that a job pushed.  `None` when it
+/// has, or when the job pushed nothing.
+///
+/// A report may say "succeeded" although no build ran: every workflow of the
+/// repository can be one that does not start for the job's branch.  So at
+/// least one listed workflow must have a run that ended in success.
+fn unproven_change(detail: &Value) -> Option<String> {
+    if !pushed_a_change(detail) {
+        return None;
+    }
+    let report = detail.pointer("/repo_info/github_actions");
+    let Some(report) = report.filter(|value| !value.is_null()) else {
+        return Some("the change was pushed without a report about its build".to_string());
+    };
+    if report.get("succeeded").and_then(Value::as_bool) != Some(true) {
+        return Some("GitHub gave no successful verdict on the pushed change".to_string());
+    }
+    let ran = report
+        .get("workflows")
+        .and_then(Value::as_array)
+        .is_none_or(|workflows| {
+            workflows.iter().any(|workflow| {
+                workflow.pointer("/run/conclusion").and_then(Value::as_str) == Some("success")
+            })
+        });
+    (!ran).then(|| "no build started on GitHub for the pushed change".to_string())
+}
+
+/// Why a job that did not fail is not verified either.
+fn not_proven_reason(status: &str, detail: &Value, needs_change: bool) -> Option<String> {
+    match status {
+        "completed" if needs_change && !pushed_a_change(detail) => {
+            Some("the job ended without changing anything".to_string())
+        }
+        "completed" => unproven_change(detail),
+        NOT_PROVEN => Some(unproven_change(detail).unwrap_or_else(|| {
+            "Refiner ended the job without proof, or in a state that Conductor does not know"
+                .to_string()
+        })),
+        _ => None,
+    }
+}
+
+/// The reason to hold a run as not proven.  `None` when it is verified, or
+/// when something shows that the work itself is bad: then it has failed.
+fn held_as_not_proven(verification: &Value) -> Option<String> {
+    let reason = verification.get("not_proven")?.as_str()?;
+    let listed = |key: &str| {
+        verification
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    let reasons = listed("reasons");
+    let bad_work = !listed("stage_failures").is_empty()
+        || (!reasons.is_empty()
+            && crate::failure_cause::classify_error(&reasons.join("; ")).is_attributable());
+    (!bad_work).then(|| reason.to_string())
 }
 
 fn needs_terminal_commit_refresh(detail: &Value) -> bool {
@@ -3780,7 +3924,9 @@ fn needs_terminal_commit_refresh(detail: &Value) -> bool {
         && extract_commit_sha(detail).is_none()
 }
 
-fn verify_refiner_result(detail: &Value) -> Value {
+/// Refiner's own account of a job.  With `needs_change`, a job that pushed
+/// nothing has not done its work, even if it ended well.
+fn verify_refiner_result(detail: &Value, needs_change: bool) -> Value {
     let status = refiner_effective_status(detail);
     let mut stage_failures = Vec::new();
     if let Some(stages) = detail.get("stages").and_then(Value::as_array) {
@@ -3799,10 +3945,15 @@ fn verify_refiner_result(detail: &Value) -> Value {
 
     let mut findings = Vec::new();
     collect_verification_findings(String::new(), detail, &mut findings);
-    let passed = status == "completed" && stage_failures.is_empty() && findings.is_empty();
+    let not_proven = not_proven_reason(&status, detail, needs_change);
+    let passed = status == "completed"
+        && not_proven.is_none()
+        && stage_failures.is_empty()
+        && findings.is_empty();
     json!({
         "passed": passed,
         "job_status": status,
+        "not_proven": not_proven,
         "stage_failures": stage_failures,
         "reasons": findings,
     })
@@ -4333,6 +4484,7 @@ mod tests {
         async fn job_detail(_: axum::extract::Path<String>) -> Json<Value> {
             Json(json!({
                 "status": "completed",
+                "repo_info": proven_change(),
                 "stages": [
                     {"name": "plan", "status": "completed"},
                     {"name": "apply", "status": "completed"},
@@ -4418,23 +4570,29 @@ mod tests {
     async fn spawn_mock_rollback_surface(
         successful: bool,
     ) -> (String, tokio::task::JoinHandle<()>) {
+        let report = json!({"succeeded": successful});
+        spawn_rollback_surface_with_report(successful, report).await
+    }
+
+    async fn spawn_rollback_surface_with_report(
+        successful: bool,
+        report: Value,
+    ) -> (String, tokio::task::JoinHandle<()>) {
         async fn submit_job() -> Json<Value> {
             Json(json!({"job_id": "rollback-job"}))
         }
         let status = if successful { "completed" } else { "failed" };
-        let actions_succeeded = successful;
         let app = Router::new()
             .route("/api/jobs", post(submit_job))
             .route(
                 "/api/jobs/{job_id}",
-                get(move |_: axum::extract::Path<String>| async move {
-                    Json(json!({
+                get(move |_: axum::extract::Path<String>| {
+                    let detail = json!({
                         "status": status,
                         "stages": [],
-                        "repo_info": {
-                            "github_actions": {"succeeded": actions_succeeded}
-                        }
-                    }))
+                        "repo_info": {"github_actions": report}
+                    });
+                    async move { Json(detail) }
                 }),
             )
             .route("/healthz", get(|| async { Json(json!({"status": "ok"})) }));
@@ -5168,6 +5326,85 @@ mod tests {
         handle.abort();
     }
 
+    /// A protected target whose run ends with `status` and a report about
+    /// builds of which none ran.
+    async fn protected_run(
+        status: &str,
+        rollback_report: Value,
+    ) -> (WorkItem, WorkExecution, Value) {
+        let (base_url, handle) = spawn_rollback_surface_with_report(true, rollback_report).await;
+        let mut config = ConductorConfig::default();
+        config.safety.health_check_window_seconds = 1;
+        config.safety.health_check_interval_seconds = 1;
+        config.execution.poll_interval_seconds = 1;
+        config.validation.enabled = false;
+        config.validation.require_success = false;
+        let mut item = operator_race_item();
+        item.status = WorkStatus::InOperation;
+        item.delivery_stage = DeliveryStage::Integration;
+        item.plan = json!({"action": "change"});
+        let mut execution = WorkExecution::new(
+            item.id,
+            item.target_service.clone(),
+            item.delivery_stage,
+            item.rollout_strategy,
+        );
+        execution.request_payload =
+            json!({"repo_url": "https://example.test/r", "work_branch": "conductor/x"});
+        let repository = MemoryRepository::new();
+        repository.upsert_work_item(&item).await.expect("item");
+        let service = rollback_service(&base_url);
+        let execution = complete_refiner_execution(
+            &repository,
+            &config,
+            &mut item,
+            execution,
+            None,
+            &build_http_client(2).expect("client"),
+            &base_url,
+            "job",
+            Some(&service),
+            &ResumeContext {
+                required_verifications: Vec::new(),
+                requires_live_protected_readiness: true,
+                safety_contract: json!({"required": true}),
+                safety_baseline: json!({"passed": true}),
+                process: Uuid::new_v4(),
+            },
+            json!({"status": status, "repo_info": {"commit_sha": "abcdef1234567",
+                "github_actions": {"succeeded": true, "workflows": []}}}),
+        )
+        .await
+        .expect("execution");
+        handle.abort();
+        let rollback = execution.latest_payload["safety"]["rollback"].clone();
+        (item, execution, rollback)
+    }
+
+    /// The change is on a branch of its own and nothing shows that it is bad,
+    /// so it is not reverted.  A failed run still is, and a revert without a
+    /// build that ran has not succeeded.
+    #[tokio::test]
+    async fn a_protected_run_without_proof_is_not_rolled_back() {
+        let (item, execution, rollback) =
+            protected_run("completed", json!({"succeeded": true})).await;
+        assert!(execution.is_not_proven());
+        assert_eq!(rollback["attempted"], false);
+        assert_eq!(item.status, WorkStatus::OnHold);
+        assert!(!item.stage_is_validated(DeliveryStage::Integration));
+
+        for (report, succeeded) in [
+            (json!({"succeeded": true}), true),
+            (json!({"succeeded": true, "workflows": []}), false),
+        ] {
+            let (item, execution, rollback) = protected_run("failed", report).await;
+            assert_eq!(execution.status, ExecutionStatus::Failure);
+            assert_eq!(rollback["attempted"], true);
+            assert_eq!(rollback["succeeded"], succeeded);
+            assert_eq!(item.status, WorkStatus::Failure);
+        }
+    }
+
     #[test]
     fn job_payload_uses_configured_canary_percentage() {
         let mut config = ConductorConfig::default();
@@ -5283,36 +5520,41 @@ mod tests {
 
     #[test]
     fn verification_fails_when_failed_stage_exists() {
-        let report = verify_refiner_result(&json!({
-            "status": "completed",
-            "stages": [
-                {"name": "plan", "status": "completed"},
-                {"name": "verify", "status": "failed"}
-            ]
-        }));
+        let report = verify_refiner_result(
+            &json!({
+                "status": "completed",
+                "stages": [
+                    {"name": "plan", "status": "completed"},
+                    {"name": "verify", "status": "failed"}
+                ]
+            }),
+            false,
+        );
         assert_eq!(report.get("passed").and_then(Value::as_bool), Some(false));
     }
 
+    /// Refiner sets an end time and an exit code when its solver ends, and then
+    /// pushes the change and waits for the builds.  The job still runs.
     #[test]
-    fn terminal_refiner_metadata_overrides_stale_running_status() {
-        let detail = json!({
-            "status": "running",
-            "progress": 100,
-            "finished_at": "01/09/2026 13:26:24",
-            "exit_code": 2,
-            "stages": [
-                {"name": "execute", "status": "failed"},
-                {"name": "finalize", "status": "failed"}
-            ]
-        });
-
-        assert_eq!(refiner_effective_status(&detail), "failed");
-        let report = verify_refiner_result(&detail);
-        assert_eq!(
-            report.get("job_status").and_then(Value::as_str),
-            Some("failed")
-        );
-        assert_eq!(report.get("passed").and_then(Value::as_bool), Some(false));
+    fn a_running_job_has_not_ended_whatever_its_other_fields_say() {
+        for status in ["running", "queued", "paused", "Running"] {
+            for (exit_code, stage) in [(0, "completed"), (2, "failed")] {
+                let detail = json!({
+                    "status": status,
+                    "progress": 100,
+                    "finished_at": "01/09/2026 13:26:24",
+                    "exit_code": exit_code,
+                    "stages": [{"name": "execute", "status": stage}]
+                });
+                let word = refiner_effective_status(&detail);
+                assert_eq!(word, status.to_ascii_lowercase());
+                assert!(!is_refiner_end_state(&word), "{status}");
+                for needs_change in [true, false] {
+                    let report = verify_refiner_result(&detail, needs_change);
+                    assert_eq!(report["passed"], false, "{status}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -5332,6 +5574,55 @@ mod tests {
         assert!(!is_transient_refiner_poll_error(&anyhow!(
             "upstream_error (status 400): invalid job id"
         )));
+    }
+
+    /// Between the end of its solver and the verdict on the pushed change, a
+    /// job reports an end time and an exit code, and that it is running.
+    #[tokio::test]
+    async fn a_job_is_followed_until_its_state_says_that_it_ended() {
+        let answers = Arc::new(std::sync::Mutex::new(vec![
+            json!({"status": "failed", "finished_at": "01/01/2027 12:09:00", "exit_code": 1}),
+            json!({"status": "running", "finished_at": "01/01/2027 12:00:00", "exit_code": 2,
+                "stages": [{"name": "execute", "status": "failed"}]}),
+            json!({"status": "running", "finished_at": "01/01/2027 12:00:00", "exit_code": 0}),
+        ]));
+        let left = answers.clone();
+        let app = Router::new().route(
+            "/api/jobs/{job_id}",
+            get(move || {
+                let answer = left.lock().unwrap().pop().unwrap_or_default();
+                async move { Json(answer) }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+        let mut config = ConductorConfig::default();
+        config.execution.poll_interval_seconds = 1;
+        let repository = MemoryRepository::new();
+        let mut item = operator_race_item();
+        repository.upsert_work_item(&item).await.expect("item");
+        let mut execution = WorkExecution::new(
+            item.id,
+            item.target_service.clone(),
+            item.delivery_stage,
+            item.rollout_strategy,
+        );
+        let detail = poll_refiner_job(
+            &build_http_client(2).expect("client"),
+            &config,
+            &base_url,
+            "job",
+            &mut item,
+            &mut execution,
+            &repository,
+            None,
+        )
+        .await
+        .expect("detail");
+        server.abort();
+        assert_eq!(detail["status"], "failed");
+        assert!(answers.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -6134,7 +6425,31 @@ mod tests {
         item_id: Uuid,
         patch: WorkItemPatch,
     ) -> (String, tokio::task::JoinHandle<()>) {
-        let patch = Arc::new(tokio::sync::Mutex::new(Some(patch)));
+        let detail = json!({"status": "completed", "repo_info": proven_change()});
+        spawn_refiner_surface_ending_with(repository, item_id, Some(patch), detail).await
+    }
+
+    /// What Refiner reports about a change that it pushed and GitHub built.
+    fn proven_change() -> Value {
+        json!({
+            "commit_sha": "abcdef1234567",
+            "base_commit_sha": "1234567abcdef",
+            "github_actions": {"enabled": true, "checked": true, "succeeded": true, "workflows": [
+                {"workflow_file": "ci.yml", "succeeded": true,
+                    "run": {"status": "completed", "conclusion": "success"}}
+            ]}
+        })
+    }
+
+    /// Refiner surface whose job ends with `detail`.  A patch is applied to
+    /// the work item before the first answer.
+    async fn spawn_refiner_surface_ending_with(
+        repository: Arc<MemoryRepository>,
+        item_id: Uuid,
+        patch: Option<WorkItemPatch>,
+        detail: Value,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let patch = Arc::new(tokio::sync::Mutex::new(patch));
         let app = Router::new()
             .route(
                 "/api/health",
@@ -6170,6 +6485,7 @@ mod tests {
                 get(move |_: axum::extract::Path<String>| {
                     let repository = repository.clone();
                     let patch = patch.clone();
+                    let detail = detail.clone();
                     async move {
                         if let Some(patch) = patch.lock().await.take() {
                             repository
@@ -6177,7 +6493,7 @@ mod tests {
                                 .await
                                 .expect("operator patch");
                         }
-                        Json(json!({"status": "completed"}))
+                        Json(detail)
                     }
                 }),
             );
@@ -6411,6 +6727,275 @@ mod tests {
                 .any(|note| note.contains("left as the operator set them"))
         );
         handle.abort();
+    }
+
+    /// A word for the end of a job that Conductor does not know must never
+    /// pass as verified, whatever else the answer says.
+    #[test]
+    fn only_the_word_completed_can_pass() {
+        let ended = |status: Value, exit_code: i64| {
+            json!({"status": status, "finished_at": "01/01/2027 12:00:00", "exit_code": exit_code,
+                "stages": [{"name": "execute", "status": "completed"}],
+                "repo_info": proven_change()})
+        };
+        for status in ["completed", "Completed"] {
+            let verification = verify_refiner_result(&ended(json!(status), 0), true);
+            assert_eq!(verification["passed"], true, "{status}");
+            assert_eq!(verification["not_proven"], Value::Null, "{status}");
+        }
+        for status in [
+            json!("not_proven"),
+            json!("NOT_PROVEN"),
+            json!(" not_proven "),
+            json!("not proven"),
+            json!("unproven"),
+            json!("success"),
+            json!("succeeded"),
+            json!("verified"),
+            json!("done"),
+            json!("ok"),
+            json!("completed_with_warnings"),
+            json!("blocked"),
+            json!("error"),
+            json!(""),
+            json!(0),
+            Value::Null,
+        ] {
+            for needs_change in [true, false] {
+                let verification = verify_refiner_result(&ended(status.clone(), 0), needs_change);
+                assert_eq!(verification["passed"], false, "{status}");
+                assert_eq!(verification["job_status"], NOT_PROVEN, "{status}");
+                assert!(held_as_not_proven(&verification).is_some(), "{status}");
+            }
+        }
+        // The word itself ends the job, also without an end time.  Its exit
+        // code is for older readers.  With an unknown word it is a failure.
+        let word = |detail: Value| refiner_effective_status(&detail);
+        assert_eq!(word(json!({"status": "not_proven"})), NOT_PROVEN);
+        assert_eq!(word(ended(json!("not_proven"), 3)), NOT_PROVEN);
+        assert_eq!(word(ended(json!("kaputt"), 3)), "failed");
+    }
+
+    #[test]
+    fn a_pushed_change_needs_a_build_that_ran() {
+        let skipped = json!({"workflow_file": "release.yml", "succeeded": true, "run": null,
+            "reason": "workflow does not trigger on push to branch conductor/x"});
+        let ran = json!({"workflow_file": "ci.yml", "succeeded": true,
+            "run": {"status": "completed", "conclusion": "success"}});
+        let broken = json!({"workflow_file": "ci.yml", "succeeded": false,
+            "run": {"status": "completed", "conclusion": "failure"}});
+        let report = |succeeded: Value, workflows: Value| {
+            json!({"repo_info": {"commit_sha": "abcdef1",
+                "github_actions": {"succeeded": succeeded, "workflows": workflows}}})
+        };
+        let commits = |commit: &str, base: &str| json!({"repo_info": {"commit_sha": commit, "base_commit_sha": base}});
+        // (answer, a change was pushed, passes)
+        for (detail, pushed, passes) in [
+            (json!({}), false, false),
+            (
+                json!({"repo_info": {"commit_sha": "abcdef1"}}),
+                false,
+                false,
+            ),
+            (commits("abcdef1", ""), false, false),
+            (commits("abcdef1", "abcdef1"), false, false),
+            (commits("abcdef1", "1234567"), true, false),
+            (json!({"repo_info": {"github_actions": null}}), false, false),
+            (
+                json!({"repo_info": {"github_actions": {"succeeded": true}}}),
+                true,
+                true,
+            ),
+            (report(json!(true), json!([ran])), true, true),
+            (report(json!(true), json!([skipped, ran])), true, true),
+            (report(json!(true), json!([skipped])), true, false),
+            (report(json!(true), json!([broken])), true, false),
+            (report(json!(true), json!([])), true, false),
+            (report(json!(null), json!([ran])), true, false),
+            (report(json!(false), json!([ran])), true, false),
+            (report(json!("true"), json!([ran])), true, false),
+        ] {
+            assert_eq!(pushed_a_change(&detail), pushed, "{detail}");
+            let mut completed = detail.clone();
+            completed["status"] = json!("completed");
+            let verification = verify_refiner_result(&completed, true);
+            assert_eq!(verification["passed"], passes, "{detail}");
+            assert_eq!(
+                held_as_not_proven(&verification).is_none(),
+                passes,
+                "{detail}"
+            );
+            // A later stage looks at a change that is there already.
+            let later = verify_refiner_result(&completed, false);
+            assert_eq!(later["passed"], passes || !pushed, "{detail}");
+        }
+    }
+
+    #[test]
+    fn bad_work_is_a_failure_even_without_proof() {
+        for (reasons, stage_failures, held) in [
+            (json!([]), json!([]), true),
+            (
+                json!(["no project-native validation command found"]),
+                json!([]),
+                true,
+            ),
+            (
+                json!(["failed_tests indicates a verification problem"]),
+                json!([]),
+                false,
+            ),
+            (
+                json!(["protected-target post-rollout health degraded"]),
+                json!([]),
+                false,
+            ),
+            (json!([]), json!(["verify:failed"]), false),
+        ] {
+            let verification = json!({"passed": false, "not_proven": "no build started",
+                "reasons": reasons, "stage_failures": stage_failures});
+            assert_eq!(
+                held_as_not_proven(&verification).is_some(),
+                held,
+                "{verification}"
+            );
+        }
+    }
+
+    /// Runs one item against a Refiner whose job ends with `detail`.
+    async fn run_ending_with(
+        detail: Value,
+        stage: DeliveryStage,
+        patch: Option<WorkItemPatch>,
+        auto_advance: bool,
+    ) -> (WorkItem, WorkExecution, Vec<Option<String>>) {
+        let repository = Arc::new(MemoryRepository::new());
+        let mut item = operator_race_item();
+        item.delivery_stage = stage;
+        if stage == DeliveryStage::Testing {
+            item.validated_stages = vec![DeliveryStage::Development];
+        }
+        repository.upsert_work_item(&item).await.expect("item");
+        let (refiner_url, handle) =
+            spawn_refiner_surface_ending_with(repository.clone(), item.id, patch, detail).await;
+        let mut config = ConductorConfig::default();
+        config.integrations.refiner.base_url = Some(refiner_url);
+        config.integrations.refiner.timeout_seconds = 2;
+        config.execution.poll_interval_seconds = 1;
+        config.validation.enabled = false;
+        config.validation.require_success = false;
+        config.delivery.auto_advance = auto_advance;
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let callback: ExecutionEventCallback = Arc::new(move |event| {
+            if event.event_type == "execution.verification" {
+                sink.lock().unwrap().push(event.status);
+            }
+        });
+        let execution = execute_specific_work_item(
+            repository.as_ref(),
+            &config,
+            item.id,
+            false,
+            Some(&callback),
+        )
+        .await
+        .expect("execution");
+        handle.abort();
+        let item = repository.get_work_item(item.id).await.unwrap().unwrap();
+        let events = events.lock().unwrap().clone();
+        (item, execution, events)
+    }
+
+    #[tokio::test]
+    async fn a_run_without_proof_is_held_and_validates_no_stage() {
+        for detail in [
+            // Refiner says so; the exit code is for older readers.
+            json!({"status": "not_proven", "exit_code": 3, "finished_at": "01/01/2027 12:00:00",
+                "repo_info": {"commit_sha": "abcdef1234567", "base_commit_sha": "1234567abcdef",
+                    "github_actions": {"succeeded": null, "workflows": []}}}),
+            json!({"status": "some_new_word", "finished_at": "01/01/2027 12:00:00",
+                "repo_info": proven_change()}),
+            // An older Refiner says "succeeded" although nothing ran.
+            json!({"status": "completed", "repo_info": {"commit_sha": "abcdef1234567",
+                "github_actions": {"succeeded": true, "workflows": [
+                    {"workflow_file": "release.yml", "succeeded": true, "run": null}]}}}),
+            // Nothing was changed.
+            json!({"status": "completed", "repo_info": {"commit_sha": "abcdef1234567"}}),
+            json!({"status": "completed"}),
+        ] {
+            for auto_advance in [true, false] {
+                let (item, execution, events) = run_ending_with(
+                    detail.clone(),
+                    DeliveryStage::Development,
+                    None,
+                    auto_advance,
+                )
+                .await;
+                assert_eq!(execution.status, ExecutionStatus::Blocked, "{detail}");
+                assert!(execution.is_not_proven(), "{detail}");
+                assert_eq!(execution.verification["passed"], false, "{detail}");
+                assert!(execution.finished_at.is_some());
+                let error = execution.error.clone().unwrap_or_default();
+                assert!(error.starts_with("not proven: "), "{error}");
+                assert_eq!(item.status, WorkStatus::OnHold, "{detail}");
+                assert!(!item.execution_approved, "{detail}");
+                assert!(item.validated_stages.is_empty(), "{detail}");
+                assert_eq!(item.delivery_stage, DeliveryStage::Development, "{detail}");
+                assert_eq!(item.progress_pct, 0, "{detail}");
+                assert!(crate::approvals::is_held_as_not_proven(&item), "{detail}");
+                assert_eq!(events, [Some(NOT_PROVEN.to_string())], "{detail}");
+                // Nothing is learned about the work, and no try is used up.
+                assert!(crate::challenges::execution_outcome(&execution).is_none());
+                assert!(crate::failure_cause::classify(&execution).is_none());
+                assert!(crate::failure_cause::consecutive_failures(&[execution]).is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_later_stage_may_change_nothing_but_needs_proof_for_what_it_pushes() {
+        let (item, execution, _) = run_ending_with(
+            json!({"status": "completed", "repo_info": {"commit_sha": "abcdef1234567"}}),
+            DeliveryStage::Testing,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(execution.status, ExecutionStatus::Success);
+        assert!(item.stage_is_validated(DeliveryStage::Testing));
+
+        let (item, execution, _) = run_ending_with(
+            json!({"status": "completed", "repo_info": {"commit_sha": "abcdef1234567",
+                "github_actions": {"succeeded": true, "workflows": []}}}),
+            DeliveryStage::Testing,
+            None,
+            true,
+        )
+        .await;
+        assert!(execution.is_not_proven());
+        assert_eq!(item.delivery_stage, DeliveryStage::Testing);
+        assert!(!item.stage_is_validated(DeliveryStage::Testing));
+        assert!(item.stage_is_validated(DeliveryStage::Development));
+    }
+
+    #[tokio::test]
+    async fn an_operators_hold_during_a_run_without_proof_is_kept() {
+        let hold = WorkItemPatch {
+            status: Some(WorkStatus::OnHold),
+            ..WorkItemPatch::default()
+        };
+        let (item, execution, _) = run_ending_with(
+            json!({"status": "not_proven"}),
+            DeliveryStage::Development,
+            Some(hold),
+            true,
+        )
+        .await;
+        assert!(execution.is_not_proven());
+        assert_eq!(item.status, WorkStatus::OnHold);
+        assert!(item.execution_approved, "left as the operator set it");
+        assert!(item.validated_stages.is_empty());
     }
 
     /// An operator abort stops following the Refiner job and is recorded as
