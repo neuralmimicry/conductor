@@ -152,7 +152,9 @@ async fn report_events(
         }
         RecordEvents::NotFound => Err(ApiError::not_found("agent run not found")),
         RecordEvents::NotYours => Err(not_yours()),
-        RecordEvents::Ended => Err(ApiError::conflict("this run has ended")),
+        // 409 is about one event of the report, which the sender can leave
+        // out; 410 is about the whole run.
+        RecordEvents::Ended => Err(ApiError::new(StatusCode::GONE, "this run has ended")),
         RecordEvents::Refused(reason) => Err(ApiError::conflict(reason)),
     }
 }
@@ -246,7 +248,8 @@ async fn snapshot(
 
 /// Server-sent events: one `snapshot`, then an `update` for every change.
 /// A reader that falls behind gets a new `snapshot`, never a silent gap.
-/// The token is read from the header only.
+/// The token is read from the header only, and the right to read is checked
+/// again while the stream is open: a right that was withdrawn ends it.
 async fn stream_agents(
     State(service): State<ConductorService>,
     headers: HeaderMap,
@@ -256,9 +259,14 @@ async fn stream_agents(
     // (the reader skips it by its revision) but is never lost.
     let receiver = service.agent_feed.updates.subscribe();
     let shutdown = service.subscribe_shutdown();
+    // As often as a right is asked for anew on the other routes.
+    let period = Duration::from_secs(service.config.security.customers_cache_ttl_seconds.max(1));
+    let mut recheck = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let access = (headers, recheck);
     let stream = stream::unfold(
-        (service, receiver, shutdown, true),
-        |(service, mut receiver, mut shutdown, mut behind)| async move {
+        (service, receiver, shutdown, access, true),
+        |(service, mut receiver, mut shutdown, mut access, mut behind)| async move {
             loop {
                 if behind {
                     // Whatever is waiting is part of the snapshot.
@@ -266,7 +274,7 @@ async fn stream_agents(
                     match snapshot_value(&service).await {
                         Ok(value) => {
                             let event = Event::default().event("snapshot").data(value.to_string());
-                            return Some((Ok(event), (service, receiver, shutdown, false)));
+                            return Some((Ok(event), (service, receiver, shutdown, access, false)));
                         }
                         Err(error) => {
                             tracing::warn!(error = %error, "agent snapshot failed; closing the stream");
@@ -277,12 +285,19 @@ async fn stream_agents(
                 let received = tokio::select! {
                     biased;
                     _ = shutdown.wait_for(|stopping| *stopping) => return None,
-                    received = receiver.recv() => received,
+                    _ = access.1.tick() => None,
+                    received = receiver.recv() => Some(received),
+                };
+                let Some(received) = received else {
+                    if service.authorize_read(&access.0).await.is_err() {
+                        return None;
+                    }
+                    continue;
                 };
                 match received {
                     Ok(text) => {
                         let event = Event::default().event("update").data(&*text);
-                        return Some((Ok(event), (service, receiver, shutdown, false)));
+                        return Some((Ok(event), (service, receiver, shutdown, access, false)));
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => behind = true,
                     Err(broadcast::error::RecvError::Closed) => return None,
@@ -353,9 +368,10 @@ async fn list_events(
 mod tests {
     use super::*;
     use crate::{
-        agent_runs::tests::event,
-        agent_runs::{AgentEvent, EVENT_SCHEMA, EventKind, MessageKind},
+        agent_runs::tests::{check, event, task},
+        agent_runs::{AgentEvent, EVENT_SCHEMA, EventKind, MessageKind, TaskState},
         app::build_router,
+        challenges::Verdict,
         config::ConductorConfig,
         integrations::build_http_client,
         storage::memory::MemoryRepository,
@@ -367,18 +383,21 @@ mod tests {
     use futures::StreamExt;
     use tower::util::ServiceExt;
 
+    type Gone = Arc<std::sync::Mutex<Vec<String>>>;
+
     /// Customers stand-in: the bearer `<user>.<level>` is that user with
-    /// that Conductor level.
-    async fn customers() -> String {
+    /// that Conductor level, until the user is among the `gone`.
+    async fn customers(gone: Gone) -> String {
         let app = Router::new().route(
             "/api/session",
-            get(|headers: HeaderMap| async move {
+            get(move |headers: HeaderMap| async move {
                 let token = crate::auth::bearer_token(&headers)
                     .unwrap_or_default()
                     .to_string();
                 let (user, level) = token.split_once('.').unwrap_or(("", ""));
+                let gone = gone.lock().expect("lock").iter().any(|name| name == user);
                 Json(json!({
-                    "authenticated": !user.is_empty(),
+                    "authenticated": !user.is_empty() && !gone,
                     "user": user,
                     "identity_type": "service_account",
                     "service_access": {"conductor": {"access_level": level}},
@@ -394,10 +413,15 @@ mod tests {
     }
 
     async fn app() -> (Router, ConductorService) {
+        app_with(Gone::default(), 30).await
+    }
+
+    async fn app_with(gone: Gone, cache_seconds: u64) -> (Router, ConductorService) {
         let mut config = ConductorConfig::default();
         config.security.admin_token = Some("admin-token".to_string());
         config.security.allow_dashboard_without_token = false;
-        config.security.customers_session_url = Some(customers().await);
+        config.security.customers_session_url = Some(customers(gone).await);
+        config.security.customers_cache_ttl_seconds = cache_seconds;
         config.security.agent_report_only_principals = vec!["reporter".to_string()];
         config.security.challenge_ledger_only_principals = vec!["ledger".to_string()];
         config.normalize().expect("config");
@@ -632,7 +656,54 @@ mod tests {
         let (status, _) = post(finish, json!({})).await;
         assert_eq!(status, StatusCode::OK);
         let (status, _) = post(uri, report(&[message()])).await;
-        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(status, StatusCode::GONE);
+    }
+
+    /// A sender repeats what it could not deliver.  What only came late must
+    /// not stop it, and what can never be applied must be told apart from a
+    /// run that has ended.
+    #[tokio::test]
+    async fn a_late_report_is_taken_and_an_impossible_one_is_a_conflict() {
+        let (app, _service) = app().await;
+        let id = Uuid::new_v4();
+        let uri = format!("/api/v1/agent-runs/{id}/events");
+        let post = |uri: &str, body: Value| {
+            let (app, uri) = (app.clone(), uri.to_string());
+            async move {
+                send(&app, "POST", &uri, Some("worker.use"), Some(body))
+                    .await
+                    .0
+            }
+        };
+        post("/api/v1/agent-runs", new_run(id, true)).await;
+        let start = now_utc();
+        let task = |agent: &str, second: i64, state: TaskState| AgentEvent {
+            at: start + chrono::Duration::seconds(second),
+            ..task(agent, 0, "t1", state)
+        };
+        for (event, status) in [
+            (task("boss", 2, TaskState::Completed), StatusCode::OK),
+            (task("boss", 0, TaskState::Submitted), StatusCode::OK),
+            (task("boss", 3, TaskState::Working), StatusCode::CONFLICT),
+        ] {
+            assert_eq!(post(&uri, report(&[event])).await, status);
+        }
+        let check = AgentEvent {
+            at: start,
+            ..check("helper", 0, "t1", Verdict::Upheld)
+        };
+        assert_eq!(
+            post(&uri, report(&[check.clone()])).await,
+            StatusCode::CONFLICT,
+            "nobody is known to have worked on it"
+        );
+        let late = task("helper", 1, TaskState::Working);
+        assert_eq!(post(&uri, report(&[late])).await, StatusCode::OK);
+        assert_eq!(
+            post(&uri, report(&[check])).await,
+            StatusCode::CONFLICT,
+            "the helper worked on it"
+        );
     }
 
     #[tokio::test]
@@ -697,6 +768,35 @@ mod tests {
                     .push_str(std::str::from_utf8(&chunk).expect("utf-8"));
             }
         }
+    }
+
+    /// Who may read keeps the stream, whose right is withdrawn loses it.
+    #[tokio::test]
+    async fn a_withdrawn_right_ends_an_open_stream() {
+        let gone = Gone::default();
+        let (app, _service) = app_with(gone.clone(), 1).await;
+        let id = Uuid::new_v4();
+        send(
+            &app,
+            "POST",
+            "/api/v1/agent-runs",
+            Some("worker.use"),
+            Some(new_run(id, true)),
+        )
+        .await;
+        let mut frames = Frames::open(&app).await;
+        assert_eq!(frames.next().await.expect("frame").0, "snapshot");
+        let reader = tokio::spawn(async move {
+            let first = frames.next().await;
+            (first, frames)
+        });
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        store(&app, id, &[message()]).await;
+        let (update, mut frames) = reader.await.expect("reader");
+        assert_eq!(update.expect("still open after two checks").0, "update");
+
+        gone.lock().expect("lock").push("viewer".to_string());
+        assert!(frames.next().await.is_none(), "the stream ends");
     }
 
     async fn store(app: &Router, id: Uuid, events: &[AgentEvent]) {

@@ -12,8 +12,8 @@ use super::postgres::PostgresRepository;
 use crate::{
     agent_runs::{
         AgentEvent, AgentRun, AgentRunStore, AgentState, ArtifactKind, Changed, CheckMethod,
-        EventKind, MessageKind, OpenRun, RecordEvents, Role, Route, RunAgent, RunMode, RunState,
-        RunTask, RunView, SNAPSHOT_MAX_EVENTS, SNAPSHOT_MAX_RUNS, SNAPSHOT_SILENT_HOURS,
+        EventKind, LedgerEntry, MessageKind, OpenRun, RecordEvents, Role, Route, RunAgent, RunMode,
+        RunState, RunTask, RunView, SNAPSHOT_MAX_EVENTS, SNAPSHOT_MAX_RUNS, SNAPSHOT_SILENT_HOURS,
         SNAPSHOT_WINDOW_SECONDS, Score, Step, StoredEvent, TaskState, ToolOutcome,
     },
     challenges::{Outcome, Verdict},
@@ -68,8 +68,8 @@ fn map_agent(row: &PgRow) -> Result<RunAgent> {
     })
 }
 
-fn map_task(row: &PgRow) -> Result<RunTask> {
-    Ok(RunTask {
+fn map_task(row: &PgRow, run: &AgentRun) -> Result<RunTask> {
+    let mut task = RunTask {
         task_id: row.try_get("task_id")?,
         agent_id: row.try_get("agent_id")?,
         step: optional_word(row, "step", Step::from_db)?,
@@ -80,8 +80,25 @@ fn map_task(row: &PgRow) -> Result<RunTask> {
         check_method: optional_word(row, "check_method", CheckMethod::from_db)?,
         checked_at: row.try_get("checked_at")?,
         challenge_id: row.try_get("challenge_id")?,
-        outcome: optional_word(row, "outcome", Outcome::from_db)?,
-    })
+        outcome: None,
+        independent: false,
+    };
+    let outcome = optional_word(row, "outcome", Outcome::from_db)?;
+    let entry = match (
+        row.try_get::<Option<&str>, _>("subject_kind")?,
+        row.try_get::<Option<&str>, _>("subject_ref")?,
+        row.try_get::<Option<&str>, _>("recorded_by")?,
+    ) {
+        (Some(subject_kind), Some(subject_ref), Some(recorded_by)) => Some(LedgerEntry {
+            subject_kind,
+            subject_ref,
+            recorded_by,
+            outcome,
+        }),
+        _ => None,
+    };
+    task.follow(run, entry);
+    Ok(task)
 }
 
 fn map_event(row: &PgRow) -> Result<StoredEvent> {
@@ -125,10 +142,10 @@ fn map_event(row: &PgRow) -> Result<StoredEvent> {
     })
 }
 
-async fn load_state(connection: &mut PgConnection, run_id: Uuid) -> Result<RunState> {
+async fn load_state(connection: &mut PgConnection, run: &AgentRun) -> Result<RunState> {
     let mut state = RunState::default();
     for row in sqlx::query("SELECT * FROM agent_run_agents WHERE run_id = $1")
-        .bind(run_id)
+        .bind(run.run_id)
         .fetch_all(&mut *connection)
         .await?
     {
@@ -136,14 +153,15 @@ async fn load_state(connection: &mut PgConnection, run_id: Uuid) -> Result<RunSt
         state.agents.insert(agent.agent_id.clone(), agent);
     }
     for row in sqlx::query(
-        "SELECT t.*, c.outcome FROM agent_run_tasks t \
+        "SELECT t.*, c.outcome, c.subject_kind, c.subject_ref, c.recorded_by \
+         FROM agent_run_tasks t \
          LEFT JOIN challenges c ON c.id = t.challenge_id WHERE t.run_id = $1",
     )
-    .bind(run_id)
+    .bind(run.run_id)
     .fetch_all(&mut *connection)
     .await?
     {
-        let task = map_task(&row)?;
+        let task = map_task(&row, run)?;
         state.tasks.insert(task.task_id.clone(), task);
     }
     Ok(state)
@@ -357,7 +375,7 @@ async fn load_view(
     run: AgentRun,
     mut events: Vec<AgentEvent>,
 ) -> Result<RunView> {
-    let state = load_state(connection, run.run_id).await?;
+    let state = load_state(connection, &run).await?;
     let routes = load_routes(connection, run.run_id).await?;
     let truncated = events.len() > SNAPSHOT_MAX_EVENTS;
     events.sort_by_key(|event| event.at);
@@ -450,7 +468,7 @@ impl AgentRunStore for PostgresRepository {
             return Ok(RecordEvents::Ended);
         }
         let mut new_ids = insert_events(&mut tx, run_id, events, now).await?;
-        let mut state = load_state(&mut tx, run_id).await?;
+        let mut state = load_state(&mut tx, &run).await?;
         let mut changed = Changed::default();
         let mut fresh = Vec::new();
         for event in events {
@@ -694,7 +712,7 @@ mod tests {
     use super::*;
     use crate::{
         agent_runs::{
-            NewAgentRun,
+            NewAgentRun, challenge_subject,
             tests::{at, check, event, task},
         },
         challenges::{NewChallenge, OutcomeUpdate},
@@ -874,19 +892,22 @@ mod tests {
         );
 
         // A check that names a challenge follows that challenge's outcome.
-        let challenge = NewChallenge {
-            id: None,
-            subject_kind: "advisory".to_string(),
-            subject_ref: "t1".to_string(),
-            challenger_id: "a3".to_string(),
-            challenger_version: String::new(),
-            claim: "the result of the task stands".to_string(),
-            verdict: Verdict::Upheld,
-            evidence: json!({}),
-            cost: json!({}),
-            created_at: None,
-        }
-        .into_challenge("test");
+        let new_challenge = |kind: &str, subject: String, recorded_by: &str| {
+            NewChallenge {
+                id: None,
+                subject_kind: kind.to_string(),
+                subject_ref: subject,
+                challenger_id: "a3".to_string(),
+                challenger_version: String::new(),
+                claim: "the result of the task stands".to_string(),
+                verdict: Verdict::Upheld,
+                evidence: json!({}),
+                cost: json!({}),
+                created_at: None,
+            }
+            .into_challenge(recorded_by)
+        };
+        let challenge = new_challenge("agent_task", challenge_subject(id, "t1"), "customers:two");
         store.insert_challenge(&challenge).await.expect("challenge");
         let checked = AgentEvent {
             challenge_id: Some(challenge.id),
@@ -900,6 +921,7 @@ mod tests {
         )
         .await;
         assert_eq!((update.score.accepted, update.score.checked), (1, 1));
+        assert!(update.tasks[0].independent, "another identity recorded it");
         store
             .record_challenge_outcome(
                 challenge.id,
@@ -917,6 +939,57 @@ mod tests {
         let view = store.agent_run(id).await.expect("run").expect("run");
         assert_eq!((view.score.accepted, view.score.checked), (0, 1));
         assert_eq!(view.tasks[0].outcome, Some(Outcome::Bad));
+
+        // The reporter's own challenge is not independent, and a challenge
+        // about something else says nothing about the task.
+        for (task_id, kind, subject, recorded_by, independent, outcome) in [
+            ("t2", "agent_task", "t2", "customers:one", false, true),
+            ("t3", "agent_task", "t2", "customers:two", false, false),
+            ("t4", "advisory", "t4", "customers:two", false, false),
+            ("t5", "agent_task", "t5", "conductor", true, true),
+        ] {
+            let challenge = new_challenge(kind, challenge_subject(id, subject), recorded_by);
+            store.insert_challenge(&challenge).await.expect("challenge");
+            store
+                .record_challenge_outcome(
+                    challenge.id,
+                    &OutcomeUpdate {
+                        outcome: Outcome::Good,
+                        outcome_detail: None,
+                        outcome_source: "test".to_string(),
+                        outcome_at: None,
+                        overwrite: false,
+                    },
+                    "test",
+                )
+                .await
+                .expect("outcome");
+            let (update, ..) = stored(
+                store,
+                id,
+                &[
+                    task("a2", 20, task_id, TaskState::Working),
+                    task("a2", 21, task_id, TaskState::Completed),
+                    AgentEvent {
+                        challenge_id: Some(challenge.id),
+                        ..check("a3", 22, task_id, Verdict::Upheld)
+                    },
+                ],
+                22,
+            )
+            .await;
+            let found = &update.tasks[0];
+            assert_eq!(found.independent, independent, "{task_id}");
+            assert_eq!(found.outcome.is_some(), outcome, "{task_id}");
+        }
+
+        // A report that comes late is stored and changes no state.
+        let late = task("a2", 15, "t1", TaskState::Working);
+        let before = store.agent_run(id).await.expect("run").expect("run").tasks;
+        let (_, accepted, _) = stored(store, id, &[late], 23).await;
+        assert_eq!(accepted, 1);
+        let after = store.agent_run(id).await.expect("run").expect("run").tasks;
+        assert_eq!(after, before);
     }
 
     async fn snapshot_rules(store: &dyn ConductorRepository) {

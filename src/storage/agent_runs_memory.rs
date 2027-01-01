@@ -10,9 +10,9 @@ use uuid::Uuid;
 use super::memory::MemoryRepository;
 use crate::{
     agent_runs::{
-        AgentEvent, AgentRun, AgentRunStore, Changed, EventKind, OpenRun, RecordEvents, Route,
-        RunState, RunTask, RunView, SNAPSHOT_MAX_EVENTS, SNAPSHOT_MAX_RUNS, SNAPSHOT_SILENT_HOURS,
-        SNAPSHOT_WINDOW_SECONDS, Score, StoredEvent,
+        AgentEvent, AgentRun, AgentRunStore, Changed, EventKind, LedgerEntry, OpenRun,
+        RecordEvents, Route, RunState, RunTask, RunView, SNAPSHOT_MAX_EVENTS, SNAPSHOT_MAX_RUNS,
+        SNAPSHOT_SILENT_HOURS, SNAPSHOT_WINDOW_SECONDS, Score, StoredEvent,
     },
     challenges::Challenge,
 };
@@ -52,10 +52,16 @@ impl StoredRun {
             .values()
             .cloned()
             .map(|mut task| {
-                task.outcome = task
-                    .challenge_id
-                    .and_then(|id| challenges.get(&id))
-                    .and_then(|challenge| challenge.outcome);
+                let challenge = task.challenge_id.and_then(|id| challenges.get(&id));
+                task.follow(
+                    &self.run,
+                    challenge.map(|challenge| LedgerEntry {
+                        subject_kind: &challenge.subject_kind,
+                        subject_ref: &challenge.subject_ref,
+                        recorded_by: &challenge.recorded_by,
+                        outcome: challenge.outcome,
+                    }),
+                );
                 task
             })
             .collect()

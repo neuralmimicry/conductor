@@ -30,6 +30,9 @@ use crate::{
     repository::ConductorRepository,
 };
 
+/// A task of an agent run, as `<run_id>/<task_id>`.
+pub const AGENT_TASK_SUBJECT: &str = "agent_task";
+
 /// What a challenge may be about.
 pub const SUBJECT_KINDS: &[&str] = &[
     "finding",
@@ -44,6 +47,7 @@ pub const SUBJECT_KINDS: &[&str] = &[
     "advisory",
     "research_snapshot",
     "pull_request",
+    AGENT_TASK_SUBJECT,
 ];
 
 /// Cost fields a challenger may report.  All but `host` are non-negative

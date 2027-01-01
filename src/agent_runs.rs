@@ -21,7 +21,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::challenges::{Outcome, Verdict, wilson_interval};
+use crate::challenges::{AGENT_TASK_SUBJECT, Outcome, Verdict, wilson_interval};
 
 pub const EVENT_SCHEMA: &str = "nm.agent-events/1";
 pub const SNAPSHOT_SCHEMA: &str = "nm.agent-snapshot/1";
@@ -140,6 +140,15 @@ word_enum!(RunMode {
 });
 
 impl TaskState {
+    /// Who reports one of these is at work on the task.  Any other state can
+    /// also be reported by the agent that handed the task out.
+    pub fn names_worker(self) -> bool {
+        matches!(
+            self,
+            Self::Working | Self::InputRequired | Self::AuthRequired
+        )
+    }
+
     /// A2A: a final task takes no further change.
     pub fn is_final(self) -> bool {
         matches!(
@@ -517,11 +526,40 @@ pub struct RunTask {
     pub challenge_id: Option<Uuid>,
     /// What really happened, from the challenge ledger.
     pub outcome: Option<Outcome>,
+    /// The check is in the challenge ledger, and another identity than the
+    /// reporter of this run put it there.  All events of a run come from one
+    /// identity, so without this a check is only what that identity says.
+    pub independent: bool,
+}
+
+/// What a task reads from the challenge that its check names.
+pub struct LedgerEntry<'a> {
+    pub subject_kind: &'a str,
+    pub subject_ref: &'a str,
+    pub recorded_by: &'a str,
+    pub outcome: Option<Outcome>,
+}
+
+/// The subject of a challenge about a task of a run.
+pub fn challenge_subject(run_id: Uuid, task_id: &str) -> String {
+    format!("{run_id}/{task_id}")
 }
 
 impl RunTask {
+    /// Takes over what the ledger says about this task's check.  A
+    /// challenge about anything else says nothing about the task, even if
+    /// the check names it.
+    pub fn follow(&mut self, run: &AgentRun, entry: Option<LedgerEntry>) {
+        let entry = entry.filter(|entry| {
+            entry.subject_kind == AGENT_TASK_SUBJECT
+                && entry.subject_ref == challenge_subject(run.run_id, &self.task_id)
+        });
+        self.outcome = entry.as_ref().and_then(|entry| entry.outcome);
+        self.independent = entry.is_some_and(|entry| entry.recorded_by != run.reported_by);
+    }
+
     /// Whether the finished task's result stands: the recorded outcome
-    /// decides, before it the independent check.  `None` while neither says.
+    /// decides, before it the check.  `None` while neither says.
     pub fn accepted(&self) -> Option<bool> {
         if self.state != TaskState::Completed {
             return None;
@@ -731,6 +769,19 @@ impl RunState {
         let (Some(task_id), Some(state)) = (&event.task_id, event.task_state) else {
             return Err("task.status needs task_id and task_state".to_string());
         };
+        if let Some(task) = self.tasks.get_mut(task_id)
+            && (event.at < task.state_at
+                || (task.state.is_final() && event.at == task.state_at && task.state != state))
+        {
+            // Older than what is known: reports can arrive out of order, and
+            // the order must not decide the result.  The state stays; who
+            // worked on the task can still be learned.
+            if task.agent_id.is_none() && state.names_worker() {
+                task.agent_id = Some(event.agent_id.clone());
+                changed.tasks.insert(task_id.clone());
+            }
+            return Ok(());
+        }
         if !self.tasks.contains_key(task_id) && self.tasks.len() >= MAX_TASKS_PER_RUN {
             return Err(format!("a run has at most {MAX_TASKS_PER_RUN} tasks"));
         }
@@ -749,6 +800,7 @@ impl RunState {
                 checked_at: None,
                 challenge_id: None,
                 outcome: None,
+                independent: false,
             });
         if task.state.is_final() && task.state != state {
             return Err(format!(
@@ -756,10 +808,11 @@ impl RunState {
                 task.state.as_str()
             ));
         }
-        // Who reports a submitted task hands it out; who reports work on it
-        // is its worker, once and for all, so that the check has somebody
-        // to be independent of.
-        if state != TaskState::Submitted {
+        // Who reports work on a task is its worker, once and for all, so
+        // that the check has somebody to be independent of.  Who reports it
+        // handed out or ended may speak for another agent: without a known
+        // worker the task then has none, and cannot be checked.
+        if state.names_worker() {
             match &task.agent_id {
                 None => task.agent_id = Some(event.agent_id.clone()),
                 Some(worker) if *worker != event.agent_id && state == TaskState::Working => {
@@ -810,6 +863,7 @@ impl RunState {
             task.checked_at = Some(event.at);
             task.challenge_id = event.challenge_id;
             task.outcome = None;
+            task.independent = false;
         }
         changed.tasks.insert(task_id.clone());
         Ok(())
@@ -1223,6 +1277,80 @@ pub(crate) mod tests {
         assert!(with(task("worker", 3, "t1", TaskState::Working)).is_err());
     }
 
+    /// The one who hands a task out may report its end for a helper that is
+    /// silent.  That does not make it the worker, and it cannot open the way
+    /// for the helper to check its own work.
+    #[test]
+    fn only_work_names_the_worker() {
+        for end in [TaskState::Completed, TaskState::Failed, TaskState::Canceled] {
+            let state = apply(&[
+                task("boss", 0, "t1", TaskState::Submitted),
+                task("boss", 2, "t1", end),
+            ])
+            .expect("state");
+            assert_eq!(state.tasks["t1"].agent_id, None, "{}", end.as_str());
+        }
+        let ended = [
+            task("boss", 0, "t1", TaskState::Submitted),
+            task("boss", 2, "t1", TaskState::Completed),
+        ];
+        for checker in ["helper", "boss", "other"] {
+            let refusal =
+                apply(&[&ended[..], &[check(checker, 3, "t1", Verdict::Upheld)]].concat())
+                    .expect_err(checker);
+            assert!(refusal.contains("nobody is recorded"), "{refusal}");
+        }
+        for state in [
+            TaskState::Working,
+            TaskState::InputRequired,
+            TaskState::AuthRequired,
+        ] {
+            let known = apply(&[task("helper", 1, "t1", state)]).expect("state");
+            assert_eq!(known.tasks["t1"].agent_id.as_deref(), Some("helper"));
+        }
+    }
+
+    /// The same reports give the same task in whatever order they arrive.
+    #[test]
+    fn a_late_task_report_changes_no_state_and_refuses_nothing() {
+        let submitted = task("boss", 0, "t1", TaskState::Submitted);
+        let working = task("helper", 1, "t1", TaskState::Working);
+        let completed = task("helper", 2, "t1", TaskState::Completed);
+        let in_order = apply(&[submitted.clone(), working.clone(), completed.clone()]);
+        let expected = in_order.expect("state").tasks["t1"].clone();
+        assert_eq!(expected.state, TaskState::Completed);
+        for order in [
+            [&completed, &working, &submitted],
+            [&completed, &submitted, &working],
+            [&working, &completed, &submitted],
+            [&submitted, &completed, &working],
+        ] {
+            let state = apply(&order.map(Clone::clone)).expect("nothing is refused");
+            assert_eq!(state.tasks["t1"], expected);
+        }
+        // Late, and from somebody else: the worker stays.
+        let state = apply(&[
+            working.clone(),
+            completed.clone(),
+            task("other", 1, "t1", TaskState::Working),
+        ])
+        .expect("late");
+        assert_eq!(state.tasks["t1"].agent_id.as_deref(), Some("helper"));
+        // In the same moment the end stands.
+        let same_moment = task("helper", 2, "t1", TaskState::Working);
+        let state = apply(&[working.clone(), completed.clone(), same_moment]).expect("same moment");
+        assert_eq!(state.tasks["t1"].state, TaskState::Completed);
+        // A real change after the end is still refused.
+        assert!(
+            apply(&[
+                working,
+                completed,
+                task("helper", 3, "t1", TaskState::Working)
+            ])
+            .is_err()
+        );
+    }
+
     #[test]
     fn one_refutation_outweighs_agreement() {
         let work = vec![
@@ -1281,6 +1409,7 @@ pub(crate) mod tests {
             checked_at: None,
             challenge_id: None,
             outcome,
+            independent: false,
         }
     }
 
