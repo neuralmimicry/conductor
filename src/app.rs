@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::{AccessLevel, Caller},
-    dashboard::render_dashboard,
+    dashboard::{render_agents_page, render_dashboard},
     error::{ApiError, ApiResult},
     intake::HeldFiler,
     models::{
@@ -71,6 +71,15 @@ pub fn build_router(service: ConductorService) -> Router {
         .route(
             "/dashboard/app.js",
             get(crate::dashboard::dashboard_app_script),
+        )
+        .route("/dashboard/agents", get(agents_page))
+        .route(
+            "/dashboard/agents-render.js",
+            get(crate::dashboard::agents_render_script),
+        )
+        .route(
+            "/dashboard/agents.js",
+            get(crate::dashboard::agents_app_script),
         )
         .nest_service("/assets", ServeDir::new("assets"))
         .route("/api/v1/summary", get(summary))
@@ -364,6 +373,13 @@ async fn metrics() -> (StatusCode, [(header::HeaderName, &'static str); 1], Stri
 
 async fn dashboard(State(service): State<ConductorService>) -> impl IntoResponse {
     render_dashboard(
+        &service.config.server.dashboard_title,
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+async fn agents_page(State(service): State<ConductorService>) -> impl IntoResponse {
+    render_agents_page(
         &service.config.server.dashboard_title,
         env!("CARGO_PKG_VERSION"),
     )
@@ -2442,6 +2458,9 @@ mod tests {
             ("/dashboard", "text/html"),
             ("/dashboard/render.js", "text/javascript"),
             ("/dashboard/app.js", "text/javascript"),
+            ("/dashboard/agents", "text/html"),
+            ("/dashboard/agents-render.js", "text/javascript"),
+            ("/dashboard/agents.js", "text/javascript"),
         ] {
             let response = app
                 .clone()

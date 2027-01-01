@@ -57,7 +57,7 @@ jobs:
       - name: Verify exact GitHub tag reference resolution
         run: node --test scripts/release-tag.test.mjs
       - name: Verify dashboard renderers escape external data
-        run: node --test scripts/dashboard-render.test.mjs scripts/dashboard-app.test.mjs
+        run: node --test scripts/dashboard-render.test.mjs scripts/dashboard-app.test.mjs scripts/agents-render.test.mjs scripts/agents-app.test.mjs
       - name: Check OCI source labels
         shell: bash
         run: |

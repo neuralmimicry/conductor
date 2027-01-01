@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Agents at work - __TITLE__</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --ground: #07070b;
+      --line: #24252e;
+      --ink: #eceef4;
+      --muted: #9a9fad;
+      --score: #f2916a;
+      --fail: #ff6b6b;
+      --text: Inter, "Segoe UI", system-ui, sans-serif;
+      --mono: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; background: var(--ground); color: var(--ink); font: 14px/1.45 var(--text); display: flex; flex-direction: column; }
+    a { color: inherit; }
+    button, select, input { font: inherit; color: var(--ink); background: #14151c; border: 1px solid #3a3c48; border-radius: 4px; padding: 5px 10px; }
+    button { cursor: pointer; }
+    button:hover { background: #20222c; }
+    :focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+    [hidden] { display: none !important; }
+    .muted { color: var(--muted); margin: 0; }
+    .hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+    header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; padding: 12px 20px; border-bottom: 1px solid var(--line); }
+    h1 { font-size: 16px; margin: 0; font-weight: 650; }
+    .clock { font-family: var(--mono); font-size: 13px; font-variant-numeric: tabular-nums; }
+    .clock span { color: var(--muted); }
+    .badge { border: 1px solid currentColor; border-radius: 4px; padding: 2px 8px; font-size: 13px; }
+    .badge.off { color: var(--fail); }
+    .badge.again { background: var(--ink); color: #07070b; }
+    header .space { flex: 1; }
+    header label { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+    .stop { border-color: var(--fail); }
+
+    .steps { list-style: none; display: grid; grid-template-columns: repeat(5, 1fr); gap: 0 14px; margin: 0; padding: 12px 20px 10px; }
+    .step { display: grid; grid-template-columns: 1fr auto; gap: 6px 8px; align-items: baseline; color: var(--muted); }
+    .step.active .step-name { color: var(--ink); font-weight: 650; }
+    .step-count { font-size: 12px; font-variant-numeric: tabular-nums; }
+    .step-line { grid-column: 1 / -1; height: 2px; background: #33353f; }
+    .step-line span { display: block; height: 100%; background: var(--score); }
+
+    main { flex: 1; display: grid; grid-template-columns: 1fr 88px; min-height: 420px; }
+    .picture { position: relative; min-width: 0; overflow: hidden; }
+    .picture canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+    .empty { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; gap: 8px; padding: 24px; }
+    .empty p { margin: 0; max-width: 56ch; }
+    .empty .what { font-size: 18px; }
+    .note { position: absolute; right: 20px; bottom: 10px; font-size: 12px; }
+    .legend { position: absolute; left: 20px; bottom: 10px; list-style: none; display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0; padding: 0; font-size: 12px; color: var(--muted); }
+    .legend li { display: flex; align-items: center; gap: 6px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; }
+    .stroke { width: 18px; border-top: 2px solid #e6c9da; }
+    .dot.failed { border: 2px solid var(--fail); }
+    .tip { position: absolute; max-width: 260px; padding: 6px 9px; background: #14151cf2; border: 1px solid #3a3c48; border-radius: 4px; font-size: 12px; pointer-events: none; }
+    .scale { position: relative; margin: 24px 14px 24px 0; border-right: 1px solid #4a4d5a; }
+    .scale > * { position: absolute; }
+    .tick { right: 12px; transform: translateY(50%); font: 11px var(--mono); color: var(--muted); }
+    .tick::after { content: ""; position: absolute; right: -12px; top: 50%; width: 7px; border-top: 1px solid #4a4d5a; }
+    .scale-name { left: 0; top: 50%; writing-mode: vertical-rl; transform: translateY(-50%) rotate(180deg); font-size: 12px; color: var(--muted); white-space: nowrap; }
+    .scale.dim .tick, .scale.dim { opacity: .55; }
+    .scale-band { right: -3px; width: 5px; background: var(--score); opacity: .55; }
+    .flag { right: 8px; transform: translateY(50%); background: var(--score); color: #180a04; font: 600 13px var(--mono); padding: 2px 6px; }
+
+    .panels { display: grid; grid-template-columns: minmax(210px, 1fr) minmax(300px, 2fr) minmax(260px, 1.4fr); border-top: 1px solid var(--line); }
+    .panels section { padding: 12px 20px 16px; min-width: 0; }
+    .panels section + section { border-left: 1px solid var(--line); }
+    h2 { font-size: 13px; font-weight: 600; margin: 0 0 8px; display: flex; justify-content: space-between; gap: 12px; }
+    h2 span, h2 label { color: var(--muted); font-weight: 400; }
+    h2 input { accent-color: var(--score); vertical-align: -2px; margin: 0 4px 0 0; }
+    .score { margin: 0 0 2px; font-size: 22px; }
+    .score.number { font-size: 40px; line-height: 1.1; font-variant-numeric: tabular-nums; }
+    .score .of { font-size: 14px; color: var(--muted); }
+    .band { position: relative; height: 8px; margin: 10px 0; background: #22242d; }
+    .band span { position: absolute; inset: 0 auto; background: var(--score); opacity: .55; }
+    .band i { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--ink); }
+    svg { display: block; width: 100%; }
+    polyline { fill: none; stroke: #d7dae3; stroke-width: 1.5; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+    .curve { height: 28px; }
+    .activity { list-style: none; margin: 0; padding: 0; max-height: 264px; overflow: auto; }
+    .row { display: grid; grid-template-columns: 128px 1fr 44px; gap: 10px; align-items: center; height: 22px; }
+    .row svg { height: 18px; }
+    .row .who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .row b, .matrix th { font: 500 12px var(--mono); }
+    .row .amount { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
+    .row.quiet { color: var(--muted); }
+    .row.quiet polyline { stroke: #3a3c48; }
+    .routes { overflow: auto; max-height: 264px; }
+    .matrix { border-collapse: separate; border-spacing: 2px; }
+    .matrix th { color: var(--muted); padding: 0 4px; text-align: right; }
+    .matrix thead th { text-align: center; }
+    .matrix td { min-width: 26px; height: 18px; background: #14151c; text-align: center; font-size: 11px; font-variant-numeric: tabular-nums; }
+    .matrix .self { background: none; }
+
+    details { border-top: 1px solid var(--line); padding: 10px 20px 16px; }
+    summary { cursor: pointer; }
+    .scroll { overflow: auto; }
+    .data { border-collapse: collapse; margin-top: 10px; font-size: 13px; font-variant-numeric: tabular-nums; }
+    .data caption { text-align: left; color: var(--muted); padding-bottom: 6px; }
+    .data th, .data td { text-align: left; padding: 4px 16px 4px 0; border-bottom: 1px solid var(--line); white-space: nowrap; font-weight: 400; }
+    .data thead th { color: var(--muted); }
+
+    @media (max-width: 860px) {
+      .steps { grid-template-columns: repeat(5, minmax(96px, 1fr)); overflow-x: auto; }
+      .step { grid-template-columns: 1fr; }
+      main { min-height: 120vw; }
+      .panels { grid-template-columns: 1fr; }
+      .panels section + section { border-left: 0; border-top: 1px solid var(--line); }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Agents at work</h1>
+    <div class="clock"><time id="clock"></time> <span id="elapsed"></span></div>
+    <div class="badge off" id="badge" role="status">Not connected</div>
+    <div class="space"></div>
+    <label id="run-choice" hidden>Run <select id="run"></select></label>
+    <label>Time shown <select id="time"><option value="15min">last 15 min</option><option value="1h">last hour</option><option value="run">whole run</option></select></label>
+    <button id="replay" hidden>Replay</button>
+    <button class="stop" id="stop-run" hidden>Stop this run</button>
+    <button class="stop" id="stop-all" hidden>Stop all runs</button>
+    <a href="/dashboard">Conductor</a>
+  </header>
+  <ol class="steps" id="steps" aria-label="Steps of the work"></ol>
+  <main>
+    <div class="picture" id="picture">
+      <canvas id="canvas" role="img" aria-label="No agent run."></canvas>
+      <div class="empty" id="empty">
+        <p class="what" id="empty-what">Connecting</p>
+        <p class="muted" id="empty-why"></p>
+        <form id="sign-in" hidden>
+          <label class="hidden" for="token">Access token</label>
+          <input id="token" type="password" autocomplete="off" placeholder="Access token" />
+          <button>Show the agents</button>
+        </form>
+      </div>
+      <ul class="legend" id="legend" aria-label="Colours"></ul>
+      <p class="note muted" id="note" hidden></p>
+      <div class="tip" id="tip" hidden></div>
+    </div>
+    <div class="scale" id="scale" aria-hidden="true"></div>
+  </main>
+  <div class="panels">
+    <section aria-labelledby="h-score"><h2 id="h-score">Accepted results</h2><div id="score"></div></section>
+    <section aria-labelledby="h-activity"><h2 id="h-activity">Agent activity <label id="ended-choice" hidden><input type="checkbox" id="ended"><span id="ended-text"></span></label> <span class="window"></span></h2><ul class="activity" id="activity"></ul></section>
+    <section aria-labelledby="h-routes"><h2 id="h-routes">Messages, row to column <span class="window"></span></h2><div class="routes" id="routes"></div></section>
+  </div>
+  <details id="details">
+    <summary>The same data as a table</summary>
+    <div class="scroll" id="table"></div>
+  </details>
+  <footer class="hidden">__VERSION__</footer>
+  <script src="/dashboard/render.js"></script>
+  <script src="/dashboard/agents-render.js"></script>
+  <script src="/dashboard/agents.js"></script>
+</body>
+</html>

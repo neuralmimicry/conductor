@@ -1,12 +1,13 @@
-//! Admin dashboard page and its scripts.
+//! Admin dashboard, the page of the agents at work, and their scripts.
 //!
-//! The page renders data from outside Conductor (Jira, Confluence, Gail,
-//! findings, validation output), so it is served with a strict
+//! The pages render data from outside Conductor (Jira, Confluence, Gail,
+//! findings, validation output), so they are served with a strict
 //! Content-Security-Policy: scripts only from this origin and no inline
 //! script or event-handler attributes.  The scripts are therefore separate
-//! files (`/dashboard/render.js`, `/dashboard/app.js`); all markup for
+//! files (`/dashboard/render.js`, `/dashboard/app.js`,
+//! `/dashboard/agents-render.js`, `/dashboard/agents.js`); all markup for
 //! external data is built by the escaping renderers in
-//! `assets/dashboard-render.js`.
+//! `assets/dashboard-render.js` and `assets/agents-render.js`.
 
 use axum::{
     http::{HeaderName, HeaderValue, header},
@@ -21,6 +22,9 @@ pub const DASHBOARD_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-
 const DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
 const DASHBOARD_RENDER_JS: &str = include_str!("../assets/dashboard-render.js");
 const DASHBOARD_APP_JS: &str = include_str!("../assets/dashboard.js");
+const AGENTS_HTML: &str = include_str!("../assets/agents.html");
+const AGENTS_RENDER_JS: &str = include_str!("../assets/agents-render.js");
+const AGENTS_APP_JS: &str = include_str!("../assets/agents.js");
 
 fn security_headers() -> [(HeaderName, HeaderValue); 5] {
     [
@@ -56,11 +60,20 @@ fn escape_html(value: &str) -> String {
     escaped
 }
 
-pub fn render_dashboard(title: &str, version: &str) -> Response {
-    let page = DASHBOARD_HTML
+fn page(html: &str, title: &str, version: &str) -> Response {
+    let page = html
         .replace("__TITLE__", &escape_html(title))
         .replace("__VERSION__", &escape_html(version));
     (security_headers(), Html(page)).into_response()
+}
+
+pub fn render_dashboard(title: &str, version: &str) -> Response {
+    page(DASHBOARD_HTML, title, version)
+}
+
+/// `GET /dashboard/agents`: the agents at work.
+pub fn render_agents_page(title: &str, version: &str) -> Response {
+    page(AGENTS_HTML, title, version)
 }
 
 fn script(body: &'static str) -> Response {
@@ -85,6 +98,17 @@ pub async fn dashboard_app_script() -> Response {
     script(DASHBOARD_APP_JS)
 }
 
+/// `GET /dashboard/agents-render.js`: state, geometry and markup of the
+/// agents page.
+pub async fn agents_render_script() -> Response {
+    script(AGENTS_RENDER_JS)
+}
+
+/// `GET /dashboard/agents.js`: stream and picture of the agents page.
+pub async fn agents_app_script() -> Response {
+    script(AGENTS_APP_JS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,35 +128,55 @@ mod tests {
     }
 
     /// CONDUCTOR-G04 static guards: no inline script for the CSP to allow,
-    /// and the admin token is never written to persistent localStorage.
+    /// and the token is never written to persistent localStorage.
     #[test]
-    fn dashboard_has_no_inline_script_and_no_persistent_token() {
-        let html = DASHBOARD_HTML.to_ascii_lowercase();
-        for (index, _) in html.match_indices("<script") {
-            let tag_end = html[index..].find('>').expect("script tag end") + index;
-            assert!(
-                html[index..tag_end].contains(" src="),
-                "inline <script> blocks are blocked by the CSP"
-            );
-            let close = html[tag_end..].find("</script>").expect("script close") + tag_end;
-            assert!(
-                html[tag_end + 1..close].trim().is_empty(),
-                "script body must be empty"
-            );
-        }
-        for attribute in [
-            " onclick=",
-            " onerror=",
-            " onload=",
-            " onchange=",
-            "javascript:",
+    fn pages_have_no_inline_script_and_no_persistent_token() {
+        for (html, scripts) in [
+            (DASHBOARD_HTML, [DASHBOARD_RENDER_JS, DASHBOARD_APP_JS]),
+            (AGENTS_HTML, [AGENTS_RENDER_JS, AGENTS_APP_JS]),
         ] {
-            assert!(!html.contains(attribute), "inline handler {attribute}");
+            let html = html.to_ascii_lowercase();
+            for (index, _) in html.match_indices("<script") {
+                let tag_end = html[index..].find('>').expect("script tag end") + index;
+                assert!(
+                    html[index..tag_end].contains(" src="),
+                    "inline <script> blocks are blocked by the CSP"
+                );
+                let close = html[tag_end..].find("</script>").expect("script close") + tag_end;
+                assert!(
+                    html[tag_end + 1..close].trim().is_empty(),
+                    "script body must be empty"
+                );
+            }
+            for attribute in [
+                " onclick=",
+                " onerror=",
+                " onload=",
+                " onchange=",
+                " onsubmit=",
+                "javascript:",
+            ] {
+                assert!(!html.contains(attribute), "inline handler {attribute}");
+            }
+            for script in scripts {
+                assert!(!script.contains("localStorage.setItem(TOKEN_STORAGE_KEY"));
+                assert!(!script.contains("localStorage.setItem('conductor_admin_token'"));
+                assert!(!script.contains("eval("));
+            }
+            assert!(scripts[1].contains("sessionStorage.setItem(TOKEN_STORAGE_KEY"));
         }
-        assert!(!DASHBOARD_APP_JS.contains("localStorage.setItem(TOKEN_STORAGE_KEY"));
-        assert!(!DASHBOARD_APP_JS.contains("localStorage.setItem('conductor_admin_token'"));
-        assert!(DASHBOARD_APP_JS.contains("sessionStorage.setItem(TOKEN_STORAGE_KEY"));
-        assert!(!DASHBOARD_APP_JS.contains("eval("));
+    }
+
+    /// The agents page is complete in itself: nothing from another address,
+    /// and the token never in an address.
+    #[test]
+    fn the_agents_page_uses_its_own_origin_only() {
+        for text in [AGENTS_HTML, AGENTS_RENDER_JS, AGENTS_APP_JS] {
+            for outside in ["http://", "https://", "@import", "url(", "token="] {
+                assert!(!text.contains(outside), "{outside}");
+            }
+        }
+        assert!(DASHBOARD_HTML.contains("href=\"/dashboard/agents\""));
     }
 
     /// AMES (FPAA circuits) is linked beside the other estate surfaces, at
