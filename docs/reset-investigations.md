@@ -23,7 +23,11 @@ SwarmHPC's `conductor_rca_evidence_site.yml` provisions this access without pers
 SSH credentials or unrestricted commands.
 
 Code/configuration proposals for known services enter the existing development
-verification and Refiner delivery pipeline. Physical maintenance remains outside
+verification and Refiner delivery pipeline as planned, unapproved work. With
+`policy.require_admin_approval`, each waits for the review like any other proposal;
+the reviewer's approval alone starts it, also when the answer says "not now".
+Release stages keep that answer. Without the setting, automatic execution approves
+the proposal. A denied proposal stays on hold for an operator. Physical maintenance remains outside
 the generic executor even if an approval cycle subsequently marks it approved.
 Deterministic child identities prevent repeated polls from duplicating proposals.
 Gail cannot mark root cause as confirmed or claim a physical repair occurred.

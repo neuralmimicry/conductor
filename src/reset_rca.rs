@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+/// `source` of the work items that repair the cause of a restart.
+pub(crate) const RESOLUTION_SOURCE: &str = "conductor_post_reset_resolution";
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Report {
@@ -148,15 +151,8 @@ pub async fn run(
                 .as_ref()
                 .filter(|target| services.iter().any(|s| &s.service_key == *target))
                 .cloned();
-            let automatic = action.kind != "hardware" && target.is_some();
-            let mut child = WorkItem::from_new(serde_json::from_value(
-                json!({"dedupe_key":child_key,"title":action.title,
-                "summary":action.requirements,"target_service":target,"delivery_stage":"development","status":if automatic {"scheduled"} else {"on_hold"},
-                "priority":100,"execution_approved":automatic,"verification_required":true,"tags":["reset-resolution","recurrence-prevention"],
-                "source":"conductor_post_reset_resolution","scheduled_for":if automatic {Some(now_utc())}else{None},
-                "plan":{"action":"resolve_reset_cause","parent_incident":request,"host":host,"kind":action.kind,"requirements_text":action.requirements,"acceptance":action.acceptance,"evidence":report.summary,"root_cause_confirmed":false,"hardware_action_authorized":false}}),
-            )?);
-            child.approval_metadata = json!({"approved":automatic,"schedule_now":automatic,"mode":"owner_authorized_reset_resolution","scope":"scoped_tested_code_or_configuration","physical_maintenance_required":action.kind=="hardware"});
+            let child =
+                resolution_item(request, host, &child_key, action, target, &report.summary)?;
             service.repository.upsert_work_item(&child).await?;
             child
         };
@@ -184,6 +180,64 @@ pub async fn run(
     event.work_item_id = Some(item.id);
     service.publish_event(event);
     Ok(())
+}
+
+/// The work item for one proposed repair.
+///
+/// A model proposed the repair, so it enters the queue like any other proposal:
+/// planned and not approved. `policy.require_admin_approval` decides what
+/// happens next: with it, the repair waits for a review; without it, the
+/// automatic execution path approves it. Physical maintenance and proposals
+/// without a known target are on hold.
+pub(crate) fn resolution_item(
+    request: &str,
+    host: &str,
+    dedupe_key: &str,
+    action: &Resolution,
+    target: Option<String>,
+    evidence: &str,
+) -> Result<WorkItem> {
+    let physical = action.kind == "hardware";
+    let deliverable = !physical && target.is_some();
+    let mut item = WorkItem::from_new(serde_json::from_value(json!({
+        "dedupe_key": dedupe_key,
+        "title": action.title,
+        "summary": action.requirements,
+        "target_service": target,
+        "delivery_stage": "development",
+        "status": if deliverable { "planned" } else { "on_hold" },
+        "priority": 100,
+        "execution_approved": false,
+        "verification_required": true,
+        "tags": ["reset-resolution", "recurrence-prevention"],
+        "source": RESOLUTION_SOURCE,
+        "plan": {
+            "action": "resolve_reset_cause",
+            "parent_incident": request,
+            "host": host,
+            "kind": action.kind,
+            "requirements_text": action.requirements,
+            "acceptance": action.acceptance,
+            "evidence": evidence,
+            "root_cause_confirmed": false,
+            "hardware_action_authorized": false,
+        },
+    }))?);
+    item.approval_metadata = json!({
+        "mode": "reset_resolution_awaiting_approval",
+        "scope": "scoped_tested_code_or_configuration",
+        "physical_maintenance_required": physical,
+    });
+    Ok(item)
+}
+
+/// Whether the reviewer's approval alone starts this work item.
+///
+/// An approval with "not now" is not reviewed again, so the item would wait for
+/// a person. A repair after a restart must not: its approval starts it as soon
+/// as its dependencies allow. Release stages keep the reviewer's answer.
+pub(crate) fn starts_on_approval(item: &WorkItem) -> bool {
+    item.source == RESOLUTION_SOURCE && !item.delivery_stage.is_release_gate()
 }
 
 // Preserve each source's identity even when a noisy source exceeds its quota.

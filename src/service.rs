@@ -3074,6 +3074,9 @@ impl ConductorService {
                                 .to_string(),
                         );
                     }
+                    if effective_approval && crate::reset_rca::starts_on_approval(&item) {
+                        decision.schedule_now = true;
+                    }
                     item.execution_approved = effective_approval;
                     item.approval_metadata =
                         build_approval_metadata(&item, &policy, &decision, effective_approval);
@@ -11004,9 +11007,187 @@ mod tests {
             .iter()
             .find(|i| i.plan["kind"] == "configuration")
             .unwrap();
-        assert_eq!(software.status, WorkStatus::Scheduled);
-        assert!(software.execution_approved);
+        // A proposed repair waits for approval; finding a cause approves nothing.
+        assert_eq!(software.status, WorkStatus::Planned);
+        assert!(!software.execution_approved);
+        assert!(software.scheduled_for.is_none());
         server.abort();
+    }
+
+    /// One proposed repair after one approval cycle with a reviewer that gives
+    /// `answer`. Returns the item and how often the reviewer was asked.
+    async fn repair_after_approval_cycle(
+        answer: &str,
+        kind: &str,
+        stage: DeliveryStage,
+        configure: impl FnOnce(&mut ConductorConfig),
+    ) -> (WorkItem, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counter = asked.clone();
+        let text = answer.to_string();
+        let app = Router::new().route(
+            "/v1/llm/complete",
+            post(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let text = text.clone();
+                async move { Json(json!({"request_id": "review-1", "text": text})) }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut config = ConductorConfig::default();
+        config.execution.enabled = false;
+        config.integrations.atlassian.enabled = false;
+        config.integrations.gail.enabled = true;
+        config.integrations.gail.base_url = Some(base);
+        config.policy.protected_services = vec![];
+        config.policy.protected_repo_roots = vec![];
+        config.policy.require_admin_approval = true;
+        config.policy.ai_approvals_enabled = true;
+        configure(&mut config);
+
+        let repository = Arc::new(MemoryRepository::new());
+        let mut target = conductor_self_test_service(&config, None);
+        target.repo_url = Some("https://github.com/neuralmimicry/conductor".to_string());
+        target.health = crate::models::ServiceHealth::Healthy;
+        repository
+            .replace_service_snapshots(&[target])
+            .await
+            .unwrap();
+        let mut item = crate::reset_rca::resolution_item(
+            "restart-0001",
+            "node-a",
+            "reset-resolution:restart-0001:0123456789abcdef",
+            &crate::reset_rca::Resolution {
+                title: "Retain bounded diagnostics".to_string(),
+                kind: kind.to_string(),
+                target_service: Some("conductor".to_string()),
+                requirements: "Add bounded persistent diagnostics and a way back".to_string(),
+                acceptance: vec!["Replay test preserves the evidence".to_string()],
+            },
+            Some("conductor".to_string()),
+            "Abrupt outage without a crash dump",
+        )
+        .unwrap();
+        item.delivery_stage = stage;
+        repository.upsert_work_item(&item).await.unwrap();
+
+        let service = ConductorService::new(
+            config,
+            repository.clone(),
+            build_http_client(2).expect("http client"),
+        );
+        service.run_ai_approval_cycle().await.unwrap();
+        server.abort();
+        let item = repository.get_work_item(item.id).await.unwrap().unwrap();
+        (item, asked.load(Ordering::SeqCst))
+    }
+
+    const REVIEW_YES: &str = r#"{"approved":true,"confidence":0.93,"risk_level":"low","reason":"ok","schedule_now":true}"#;
+    const REVIEW_YES_LATER: &str = r#"{"approved":true,"confidence":0.93,"risk_level":"low","reason":"ok","schedule_now":false}"#;
+    const REVIEW_YES_WITHOUT_TIME: &str =
+        r#"{"approved":true,"confidence":0.93,"risk_level":"low","reason":"ok"}"#;
+    const REVIEW_UNSURE: &str = r#"{"approved":true,"confidence":0.05,"risk_level":"low","reason":"unsure","schedule_now":false}"#;
+    const REVIEW_NO: &str = r#"{"approved":false,"confidence":0.93,"risk_level":"high","reason":"too broad","schedule_now":false}"#;
+
+    #[tokio::test]
+    async fn restart_repair_starts_on_the_reviewers_approval_without_a_person() {
+        for answer in [REVIEW_YES, REVIEW_YES_LATER, REVIEW_YES_WITHOUT_TIME] {
+            let (item, asked) =
+                repair_after_approval_cycle(answer, "code", DeliveryStage::Development, |_| {})
+                    .await;
+            assert_eq!(asked, 1, "{answer}");
+            assert_eq!(item.status, WorkStatus::Scheduled, "{answer}");
+            assert!(item.execution_approved, "{answer}");
+            assert!(item.scheduled_for.is_some(), "{answer}");
+            assert_eq!(item.approval_metadata["reviewed_by"], "gail", "{answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_repair_that_the_reviewer_does_not_approve_stays_on_hold() {
+        for answer in [REVIEW_NO, REVIEW_UNSURE] {
+            let (item, asked) =
+                repair_after_approval_cycle(answer, "code", DeliveryStage::Development, |_| {})
+                    .await;
+            assert_eq!(asked, 1, "{answer}");
+            assert_eq!(item.status, WorkStatus::OnHold, "{answer}");
+            assert!(!item.execution_approved, "{answer}");
+            assert!(item.scheduled_for.is_none(), "{answer}");
+            assert_eq!(item.approval_metadata["schedule_now"], false, "{answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_repair_waits_while_reviews_are_off() {
+        let (item, asked) =
+            repair_after_approval_cycle(REVIEW_YES, "code", DeliveryStage::Development, |config| {
+                config.policy.ai_approvals_enabled = false
+            })
+            .await;
+        assert_eq!(asked, 0);
+        assert_eq!(item.status, WorkStatus::Planned);
+        assert!(!item.execution_approved);
+    }
+
+    #[tokio::test]
+    async fn restart_repair_follows_automatic_execution_when_no_approval_is_required() {
+        let (item, asked) =
+            repair_after_approval_cycle(REVIEW_NO, "code", DeliveryStage::Development, |config| {
+                config.policy.require_admin_approval = false
+            })
+            .await;
+        assert_eq!(asked, 0);
+        assert_eq!(item.status, WorkStatus::Scheduled);
+        assert!(item.execution_approved);
+        assert_eq!(item.approval_metadata["mode"], "automatic_execution");
+    }
+
+    #[tokio::test]
+    async fn physical_maintenance_never_starts_by_itself() {
+        for approval_required in [true, false] {
+            let (item, _) = repair_after_approval_cycle(
+                REVIEW_YES,
+                "hardware",
+                DeliveryStage::Development,
+                |config| config.policy.require_admin_approval = approval_required,
+            )
+            .await;
+            assert_eq!(item.status, WorkStatus::OnHold, "{approval_required}");
+            assert!(item.scheduled_for.is_none(), "{approval_required}");
+        }
+    }
+
+    /// An ordinary item and a release stage keep the reviewer's "not now".
+    #[test]
+    fn only_repairs_before_a_release_stage_start_on_approval_alone() {
+        let action = crate::reset_rca::Resolution {
+            title: "Retain bounded diagnostics".to_string(),
+            kind: "code".to_string(),
+            target_service: None,
+            requirements: "Add bounded persistent diagnostics".to_string(),
+            acceptance: vec!["Replay test preserves the evidence".to_string()],
+        };
+        let mut item =
+            crate::reset_rca::resolution_item("r", "node-a", "k", &action, None, "e").unwrap();
+        assert_eq!(item.status, WorkStatus::OnHold, "no known target");
+        for (stage, expected) in [
+            (DeliveryStage::Development, true),
+            (DeliveryStage::Integration, true),
+            (DeliveryStage::Uat, false),
+            (DeliveryStage::Production, false),
+        ] {
+            item.delivery_stage = stage;
+            assert_eq!(crate::reset_rca::starts_on_approval(&item), expected);
+        }
+        item.delivery_stage = DeliveryStage::Development;
+        item.source = "planner".to_string();
+        assert!(!crate::reset_rca::starts_on_approval(&item));
     }
 
     #[tokio::test]
