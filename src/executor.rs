@@ -7211,7 +7211,9 @@ mod tests {
         ] {
             let mut config = ConductorConfig::default();
             config.validation.run_on_changes = true;
-            // There is no repository here, so a missing check must not decide.
+            // No checkout can be made below a file, so nothing is fetched.  A
+            // check that could not run must not decide here.
+            config.validation.workspace_root = "/dev/null/none".into();
             config.validation.require_success = false;
             let (item, execution, _) = run_with_config_ending_with(
                 config,
@@ -7223,7 +7225,7 @@ mod tests {
             .await;
             let verification = &execution.verification;
             assert_eq!(
-                verification["independent_validation"]["completeness"], "skipped",
+                verification["independent_validation"]["completeness"], "checkout_failed",
                 "{verification}"
             );
             let verified = status == ExecutionStatus::Success;
