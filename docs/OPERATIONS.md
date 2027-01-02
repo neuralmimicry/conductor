@@ -74,9 +74,13 @@ A program that runs agents reports them to Conductor. Names, kinds, sizes and ti
 | `POST /api/v1/agent-runs/{id}/stop`, `POST /api/v1/agent-runs/stop-all` | `control` |
 
 - The stream takes its token from the `Authorization` header only. While it is open the right to read is checked again every `customers_cache_ttl_seconds`; a right that was withdrawn ends it.
+- `?window=15min` (default), `1h` or `run` on the first two routes sets the time that the snapshot covers. It holds the newest 10,000 events of a run and says when older ones were left out.
+- `/dashboard/agents` shows the stream: every point is a recorded step, every line a recorded message. A call whose end was never reported is marked so once its agent has answered again or has stopped, or the run is over. `agent-session-reader --session <transcript>` reports a running coding-agent session to it, names and times only; the run is observed and cannot be stopped from the page.
+- "Replay" on that page shows the recorded steps of the chosen time again in at most 30 seconds. The badge says "Replay" and how many times faster for as long as it lasts, and the clock shows the time of the picture. Nothing is made up: an agent of which nothing was recorded by then is shown so, and the score stays with the live view.
+- A command that goes on in the background is a tool call named `background_job`, from its start until its agent is told of its end or stops it. An idle agent with such a call "waits for a job". If the end is never reported, that stands until the agent or the run ends.
 - A stop is a request: the answer to the sender's next report carries `stop_requested: true`, and the sender ends its agents. Only a run opened with `stoppable: true` can be asked.
 - Repeated reports are safe: an event counts once, by its `event_id`. Reports may arrive out of order: a task report older than what is known is stored and does not change the state of the task.
-- A report is taken or refused as a whole. 400 and 409 mean that one of its events is wrong or cannot be applied; the same report would be refused again, so the sender halves it until that event stands alone and leaves it out. 410 means that the run has ended.
+- A report is taken or refused as a whole. 400 and 409 mean that one of its events is wrong or cannot be applied; the same report would be refused again, so the sender halves it until that event stands alone and leaves it out (`agent-session-reader` does, and prints how many). 410 means that the run has ended.
 - Give each reporting program its own identity and list it in `security.agent_report_only_principals`. It can then do nothing else in Conductor.
 - `accepted` in the score means that a check upheld the result, or that the outcome in the challenge ledger is good.
 - The worker of a task is the agent that first reported `working` (or that it waits for an input or a sign-in). That agent's check is refused, and so is every check of a task without a known worker.
