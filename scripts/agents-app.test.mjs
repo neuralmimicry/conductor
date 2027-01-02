@@ -45,10 +45,11 @@ function view(revision, more = {}) {
 }
 
 /** Starts the page; `answer(n)` gives the n-th answer to the stream.  With
- *  `frame`, each picture is that many milliseconds after the one before. */
+ *  `frame`, the page's clock goes only forward by that many milliseconds for
+ *  each picture, so a slow computer draws the same pictures as a fast one. */
 function start(answer, token = 'secret-token', pause = 5, { frame = 0, lessMotion = false, afterFrame = () => {} } = {}) {
-  let ahead = 0;
-  const clock = { now: () => performance.now() + ahead };
+  let ahead = 1000;
+  const clock = { now: () => (frame ? ahead : performance.now()) };
   const everySecond = [];
   const elements = new Map();
   const requests = [];
@@ -118,7 +119,20 @@ function stream(text) {
   };
 }
 
-const settle = () => new Promise((resolve) => { setTimeout(resolve, 250); });
+/** Waits for turns of the event loop, not for a time: each turn lets the page
+ *  do what is due, however slow the computer is. */
+async function turns(count) {
+  for (let turn = 0; turn < count; turn += 1) await new Promise((resolve) => { setTimeout(resolve, 4); });
+}
+const settle = () => turns(60);
+
+async function until(what, holds) {
+  const limit = performance.now() + 60000;
+  while (!holds()) {
+    assert.ok(performance.now() < limit, `still waiting: ${what}`);
+    await turns(1);
+  }
+}
 
 test('the token goes into the header only and names are escaped', async () => {
   const page = start(() => stream(snapshot([view(3)])));
@@ -228,7 +242,8 @@ test('a replay shows the recorded steps again, says so in every picture, and end
   assert.match(live, /^2 agents, 2 working; 20 steps and 1 messages/);
   clicked = true;
   page.element('replay').listeners.click();
-  await new Promise((resolve) => { setTimeout(resolve, 2500); });
+  await until('the end of the replay', () => pictures.length && page.element('badge').textContent === 'Lab, live now');
+  await settle();
 
   const again = pictures.filter(({ badge }) => badge !== 'Lab, live now');
   assert.ok(again.length > 40, `${again.length} pictures`);
@@ -295,7 +310,7 @@ test('a live report does not flash in a replay', async () => {
   for (let index = 0; index < 5; index += 1) {
     const fresh = { event_id: `new${index}`, kind: 'model.finished', agent_id: 'a', at: ago(0) };
     source.write(`event: update\ndata: ${JSON.stringify(view(4 + index, { agents: [], events: [fresh] }))}\n\n`);
-    await new Promise((resolve) => { setTimeout(resolve, 60); });
+    await turns(15);
   }
   assert.ok(flashes.length > 5, `${flashes.length} pictures`);
   assert.deepEqual([...new Set(flashes)], [1], 'only the picture itself');
@@ -329,8 +344,7 @@ test('who asks for less motion gets a replay without flashes, once a second', as
   });
   await settle();
   page.element('replay').listeners.click();
-  await new Promise((resolve) => { setTimeout(resolve, 1200); });
-  assert.ok(flashes.length > 5);
+  await until('a few pictures of the replay', () => flashes.length > 8);
   assert.deepEqual([...new Set(flashes)], [1], 'only the picture itself');
   assert.ok(Math.min(...pauses.slice(1)) > 50, 'the long pause, not the short one');
 });
@@ -349,7 +363,7 @@ test('a page in the background draws nothing, and is up to date when it is seen 
     const fresh = { event_id: `new${index}`, kind: 'model.finished', agent_id: 'a', at: ago(0) };
     source.write(`event: update\ndata: ${JSON.stringify(view(4 + index, { agents: [], events: [fresh] }))}\n\n`);
     page.second();
-    await new Promise((resolve) => { setTimeout(resolve, 60); });
+    await turns(15);
   }
   assert.deepEqual([...page.element('canvas').drawn], []);
   assert.equal(pictureOf(page), before);
