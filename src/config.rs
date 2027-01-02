@@ -246,6 +246,11 @@ pub struct DeliveryConfig {
 #[serde(default)]
 pub struct ValidationConfig {
     pub enabled: bool,
+    /// Run the project's own checks on the commit that a job produced, inside
+    /// Conductor's own container.  Off: Conductor runs no code of a job, and
+    /// the proof of a change is GitHub's verdict on exactly that commit.
+    /// Conductor's self-test does not depend on this.
+    pub run_on_changes: bool,
     pub require_success: bool,
     pub allow_missing_tooling: bool,
     /// Per-command timeout, also applied to each git step of the checkout.
@@ -779,10 +784,18 @@ impl Default for AtlassianConfig {
     }
 }
 
+impl ValidationConfig {
+    /// Whether Conductor itself runs the checks of a job's change.
+    pub fn checks_changes_here(&self) -> bool {
+        self.enabled && self.run_on_changes
+    }
+}
+
 impl Default for ValidationConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            run_on_changes: false,
             require_success: true,
             allow_missing_tooling: true,
             timeout_seconds: 600,

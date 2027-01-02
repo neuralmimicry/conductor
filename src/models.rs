@@ -1589,6 +1589,16 @@ impl WorkExecution {
         }
     }
 
+    /// The run ended without an error and without proof.  It is stored as
+    /// `blocked`, so that an older version reads a run that has ended.
+    pub fn is_not_proven(&self) -> bool {
+        self.status == ExecutionStatus::Blocked
+            && self
+                .verification
+                .get("not_proven")
+                .is_some_and(serde_json::Value::is_string)
+    }
+
     pub fn mark_status(&mut self, status: ExecutionStatus) {
         self.status = status;
         self.updated_at = now_utc();

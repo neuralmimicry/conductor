@@ -32,7 +32,7 @@ function view(revision, more = {}) {
       started_at: iso(NOW - 600), updated_at: iso(NOW), ended_at: null, stop_requested_at: null, stop_requested_by: null, ...more.run,
     },
     agents: more.agents || [], tasks: more.tasks || [], routes: more.routes || [], score: more.score || NO_SCORE,
-    events: more.events || [], truncated: false,
+    events: more.events || [], truncated: more.truncated || false,
   };
 }
 
@@ -314,8 +314,29 @@ test('what the events do not say is not guessed in a replay', () => {
     events: [event('model.finished', 'a', NOW - 5), event('agent.status', 'b', NOW - 10, { agent_state: 'idle' })],
   })));
   const then = Agents.asOf(known, NOW - 300, { speed: 2, cast: Agents.listAgents(known) });
-  for (const one of Agents.listAgents(then)) assert.equal(Agents.present(then, one, NOW - 300).text, 'nothing recorded yet');
+  for (const one of Agents.listAgents(then)) assert.equal(Agents.present(then, one, NOW - 300).text, 'nothing new yet');
   assert.equal(Agents.present(then, Agents.listAgents(then)[0], NOW - 300).active, false);
+});
+
+test('a call from before the time shown says nothing about an agent that went on', () => {
+  const started = (tool, age) => event('tool.started', 'a', NOW - age, { tool, call_id: 'c' });
+  const ended = event('tool.finished', 'a', NOW - 300, { tool: 'Bash', call_id: 'c', outcome: 'ok', duration_ms: 3700000 });
+  const reply = event('model.finished', 'a', NOW - 300);
+  const text = (events, age, more = {}) => {
+    const state = loadedFor('15min', 900, view(5, { agents: [agent('a', { first_at: iso(NOW - 9000), state_at: iso(NOW - 9000), last_at: iso(NOW - 5) })], events: [...events, event('model.finished', 'a', NOW - 5)], ...more }));
+    const known = Agents.selectedRun(state);
+    const part = Agents.replayOf(state, known, NOW, 30);
+    const then = Agents.asOf(known, NOW - age, part);
+    return [NOW - part.from, Agents.present(then, Agents.listAgents(then)[0], NOW - age).text];
+  };
+  const job = started('background_job', 4000);
+  const lost = started('Bash', 4000);
+  assert.deepEqual(text([job, reply], 400), [900, 'nothing new yet'], 'the job runs, and what its agent did since is not in the time shown');
+  assert.deepEqual(text([lost, reply], 400), [900, 'nothing new yet'], 'so it is when the end of a command was never reported');
+  assert.deepEqual(text([ended], 400), [900, 'runs a command'], 'but for a command the agent waits');
+  assert.deepEqual(text([job, reply], 290), [900, 'waits for the model'], 'from its first step on it is known again');
+  assert.deepEqual(text([started('background_job', 800), reply], 400), [800, 'no news for 6 min'], 'a job that began in the time shown is a sign of life');
+  for (const old of [job, lost]) assert.deepEqual(text([old, reply], 290, { truncated: true }), [300, 'waits for the model'], 'older steps are left out: it starts with the first that has ended');
 });
 
 test('each recorded step arrives once in a replay', () => {

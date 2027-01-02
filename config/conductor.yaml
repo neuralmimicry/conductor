@@ -71,6 +71,9 @@ delivery:
 
 validation:
   enabled: true
+  # Off: the proof of a change is GitHub's verdict on exactly its commit, and
+  # Conductor runs no code of a job in its own container.
+  run_on_changes: false
   require_success: true
   allow_missing_tooling: true
   timeout_seconds: 600

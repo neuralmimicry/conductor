@@ -313,12 +313,12 @@ async fn attest_image(
     execution: &mut WorkExecution,
 ) -> Result<Value> {
     use std::process::Stdio;
-    use tokio::{io::AsyncReadExt, process::Command};
+    use tokio::io::AsyncReadExt;
     let signer = format!(
         "{}/.github/workflows/{}",
         candidate.repository, candidate.workflow
     );
-    let mut command = Command::new("/usr/bin/gh");
+    let mut command = crate::child::async_program("/usr/bin/gh");
     command
         .args([
             "attestation",
@@ -335,8 +335,6 @@ async fn attest_image(
             "--limit",
             "30",
         ])
-        .env_remove("GH_TOKEN")
-        .env_remove("GITHUB_TOKEN")
         .env("GH_PROMPT_DISABLED", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -220,6 +220,8 @@ fn refiner_trial(execution: &WorkExecution) -> Option<bool> {
             _ if execution.refiner_job_id.is_some() => Some(true),
             _ => None,
         },
+        // Refiner did its part; the proof is missing.
+        _ if execution.is_not_proven() => Some(true),
         _ => None,
     }
 }
@@ -398,6 +400,15 @@ mod tests {
         execution.refiner_job_id = job.then(|| "job".to_string());
         execution.error = error.map(ToString::to_string);
         execution
+    }
+
+    /// Refiner handled a run without proof; what is missing is the proof.
+    #[test]
+    fn a_run_without_proof_is_a_trial_that_refiner_handled() {
+        let mut run = execution("version:1.0", ExecutionStatus::Blocked, true, None);
+        assert_eq!(refiner_trial(&run), None);
+        run.verification = json!({"passed": false, "not_proven": "no build started"});
+        assert_eq!(refiner_trial(&run), Some(true));
     }
 
     const OUTAGE: &str =

@@ -202,13 +202,32 @@ Important delivery controls in `config/conductor.yaml`:
 
 Important validation controls in `config/conductor.yaml`:
 
-- `validation.enabled`: turns post-Refiner independent validation on or off.
-- `validation.require_success`: fails the execution when independent validation reports a failed or timed-out command.
+- `validation.enabled`: turns Conductor's own checks on or off: the self-test, and the checks of a job's change if `run_on_changes` is set too.
+- `validation.run_on_changes` (default `false`): also runs the project's checks on the change that a job produced, inside Conductor's own container. By default Conductor runs no code of a job. It takes the proof of a change from GitHub's checks.
+- `validation.require_success`: fails the execution when Conductor's own checks report a failed or timed-out command.
 - `validation.allow_missing_tooling`: records missing local toolchains as `unavailable` instead of failing immediately.
 - `validation.timeout_seconds`: per-command timeout for local validation commands, also applied to each git step of the checkout.
 - `validation.workspace_root` (default `/app/data/validation-workspaces`): writable directory for the per-execution checkout of the commit Refiner produced. Validation runs there, never in the read-only estate mount, and each checkout is removed afterwards.
 
-Independent validation checks out the exact change Refiner reported: the commit from `repo_info.commit_sha` (or the reported or requested work branch) is taken from the estate mount when it is already there, otherwise fetched with `--depth 1` from the reported `repo_url`. Only `https://` remotes and local paths are fetched; `github.com` fetches use `discovery.github.token` (`GITHUB_TOKEN`) through git's environment configuration, so private repositories need that token to have `contents: read`. The report records `validated_commit`, `validated_ref` and `checkout_source`. With `validation.require_success`, validation fails closed when Refiner reported no commit or branch, or when the checkout fails. The Conductor self-test is the one exception: it validates the mounted Conductor checkout itself.
+With `validation.run_on_changes`, independent validation checks out the exact change Refiner reported: the commit from `repo_info.commit_sha` (or the reported or requested work branch) is taken from the estate mount when it is already there, otherwise fetched with `--depth 1` from the reported `repo_url`. Only `https://` remotes and local paths are fetched; `github.com` fetches use `discovery.github.token` (`GITHUB_TOKEN`) through git's environment configuration, so private repositories need that token to have `contents: read`. The report records `validated_commit`, `validated_ref` and `checkout_source`. With `validation.require_success`, validation fails closed when Refiner reported no commit or branch, or when the checkout fails. The Conductor self-test is the one exception: it validates the mounted Conductor checkout itself.
+
+How a Refiner job counts:
+
+| Refiner's answer (`GET /api/jobs/{id}`) | Execution | Work item |
+|---|---|---|
+| `completed`, a pushed change, and workflow runs of exactly that commit, all ended in success | `success`, if Conductor's own checks pass too or are off | stage validated, next stage |
+| `failed`, `cancelled`, `stopped`, a failed stage, or checks that failed | `failure` | bounded retry, and rollback for protected targets, as before |
+| `not_proven`; `completed` although no build of exactly the pushed commit ran, or GitHub gave no successful verdict; `completed` without a change, in the development stage always and in later stages while Conductor's own checks are off; an ended job in any state that Conductor does not know | `blocked`, `verification.not_proven` holds the reason | on hold, approval used up, stage not validated, no retry, no rollback |
+| `queued`, `running`, `paused` | goes on | the job has not ended, also when it has an end time or an exit code |
+
+Conductor gives up on a job that shows no progress for longer than any finished run of the same repository and workflow took (until there is one: `execution.job_timeout_seconds`). Refiner shows nothing while it waits for the builds of a pushed change. So at that limit Conductor asks GitHub whether a run of exactly that commit has not ended yet, and goes on if so. If none runs, or GitHub gives no answer, Refiner has the same time once more before the execution ends as timed out. GitHub is asked with `discovery.github.token`; a private repository needs `actions: read`.
+
+An item that is held for lack of proof is not approved by automatic execution or by the AI review, because another run would end the same way. Look at the branch first. Then approve the item to run it again, or set its state yourself.
+
+Refiner reports `not_proven` with an end time and an exit code other than 0, so that an older Conductor reads a failure and never a verified change. `repo_info.github_actions.succeeded` is then empty. `repo_info.base_commit_sha` is set only when a change was pushed.
+
+Programs that Conductor starts (`git`, `ssh`, `gh` and the checks) get a short list of its environment variables, `PASSED_ON` in `src/child.rs`: where programs and their files are, the language, the time zone, the certificates and the Rust tools. A caller adds a credential only for the one program that needs it. If such a program needs a proxy, set the proxy in that program's own settings. On Linux, Conductor also hides its own environment from other programs of the same user. To try this on an image: `bash scripts/test-image-environment.sh <image>`.
+
 - `validation.max_commands`: upper bound on discovered project-native validation commands per execution.
 
 Important Atlassian controls in `config/conductor.yaml`:
