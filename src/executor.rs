@@ -5486,6 +5486,7 @@ mod tests {
             assert_eq!(execution.status, ExecutionStatus::Failure);
             assert_eq!(rollback["attempted"], true);
             assert_eq!(rollback["succeeded"], succeeded);
+            assert_eq!(rollback["github_actions_passed"], succeeded);
             assert_eq!(item.status, WorkStatus::Failure);
         }
     }
@@ -7076,6 +7077,17 @@ mod tests {
         patch: Option<WorkItemPatch>,
         auto_advance: bool,
     ) -> (WorkItem, WorkExecution, Vec<Option<String>>) {
+        let config = ConductorConfig::default();
+        run_with_config_ending_with(config, detail, stage, patch, auto_advance).await
+    }
+
+    async fn run_with_config_ending_with(
+        mut config: ConductorConfig,
+        detail: Value,
+        stage: DeliveryStage,
+        patch: Option<WorkItemPatch>,
+        auto_advance: bool,
+    ) -> (WorkItem, WorkExecution, Vec<Option<String>>) {
         let repository = Arc::new(MemoryRepository::new());
         let mut item = operator_race_item();
         item.delivery_stage = stage;
@@ -7085,7 +7097,6 @@ mod tests {
         repository.upsert_work_item(&item).await.expect("item");
         let (refiner_url, handle) =
             spawn_refiner_surface_ending_with(repository.clone(), item.id, patch, detail).await;
-        let mut config = ConductorConfig::default();
         config.integrations.refiner.base_url = Some(refiner_url);
         config.integrations.refiner.timeout_seconds = 2;
         config.execution.poll_interval_seconds = 1;
@@ -7187,6 +7198,37 @@ mod tests {
             assert_eq!(item.delivery_stage, DeliveryStage::Testing);
             assert!(!item.stage_is_validated(DeliveryStage::Testing));
             assert!(item.stage_is_validated(DeliveryStage::Development));
+        }
+    }
+
+    /// Where Conductor checks a change itself, only the first stage has to
+    /// make one: a later stage looks at the change that is there.
+    #[tokio::test]
+    async fn a_later_stage_needs_no_change_where_conductor_checks() {
+        for (stage, status) in [
+            (DeliveryStage::Testing, ExecutionStatus::Success),
+            (DeliveryStage::Development, ExecutionStatus::Blocked),
+        ] {
+            let mut config = ConductorConfig::default();
+            config.validation.run_on_changes = true;
+            // There is no repository here, so a missing check must not decide.
+            config.validation.require_success = false;
+            let (item, execution, _) = run_with_config_ending_with(
+                config,
+                json!({"status": "completed"}),
+                stage,
+                None,
+                true,
+            )
+            .await;
+            let verification = &execution.verification;
+            assert_eq!(
+                verification["independent_validation"]["completeness"], "skipped",
+                "{verification}"
+            );
+            let verified = status == ExecutionStatus::Success;
+            assert_eq!(execution.status, status, "{verification}");
+            assert_eq!(item.stage_is_validated(stage), verified);
         }
     }
 
