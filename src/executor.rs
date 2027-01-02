@@ -26,7 +26,8 @@ use crate::{
     recovery::deployment_dependency_blockers,
     repository::ConductorRepository,
     validation::{
-        ProducedChange, failure_reasons, preview_independent_validation, run_independent_validation,
+        LEFT_TO_GITHUB, ProducedChange, failure_reasons, preview_independent_validation,
+        run_independent_validation,
     },
 };
 
@@ -1392,7 +1393,8 @@ async fn complete_refiner_execution(
     let current_rollout = item.rollout_strategy;
     // The development stage produces the change that later stages look at.
     let needs_change = current_stage == DeliveryStage::Development;
-    let mut verification = verify_refiner_result(&terminal, needs_change);
+    let checked_here = config.validation.checks_changes_here();
+    let mut verification = verify_refiner_result(&terminal, needs_change, checked_here);
     if let Some(object) = verification.as_object_mut() {
         object.insert("delivery_stage".to_string(), json!(current_stage.as_str()));
         object.insert(
@@ -1412,11 +1414,7 @@ async fn complete_refiner_execution(
         repository,
     )
     .await?;
-    merge_independent_validation(
-        &mut verification,
-        &independent_validation,
-        config.validation.require_success,
-    );
+    merge_independent_validation(&mut verification, &independent_validation);
     item.notes.push(format!(
         "{} {}",
         crate::models::now_utc().to_rfc3339(),
@@ -1429,19 +1427,21 @@ async fn complete_refiner_execution(
     );
     repository.upsert_work_execution(&execution).await?;
     repository.save_work_item(item).await?;
-    emit_execution_event(
-        event_callback,
-        "execution.independent_validation",
-        format!("independent validation completed for {}", item.title),
-        Some(item),
-        Some(&execution),
-        Some(if independent_validation.passed {
-            "success"
-        } else {
-            "failure"
-        }),
-        serde_json::to_value(&independent_validation).unwrap_or_else(|_| json!({})),
-    );
+    if independent_validation.completeness != LEFT_TO_GITHUB {
+        emit_execution_event(
+            event_callback,
+            "execution.independent_validation",
+            format!("independent validation completed for {}", item.title),
+            Some(item),
+            Some(&execution),
+            Some(if independent_validation.passed {
+                "success"
+            } else {
+                "failure"
+            }),
+            serde_json::to_value(&independent_validation).unwrap_or_else(|_| json!({})),
+        );
+    }
 
     let mut safety_post_rollout = json!({"required": false});
     let mut rollback = json!({"attempted": false});
@@ -2106,7 +2106,7 @@ async fn automatic_rollback(
         .and_then(Value::as_bool)
         .unwrap_or(false)
         && unproven_change(&detail).is_none();
-    let verification = verify_refiner_result(&detail, false);
+    let verification = verify_refiner_result(&detail, false, false);
     let verification_passed = verification.get("passed").and_then(Value::as_bool) == Some(true);
     // A successful revert commit and CI run are not sufficient proof that the
     // running service recovered. Probe the same discovered endpoint after the
@@ -3862,7 +3862,8 @@ fn pushed_a_change(detail: &Value) -> bool {
 ///
 /// A report may say "succeeded" although no build ran: every workflow of the
 /// repository can be one that does not start for the job's branch.  So at
-/// least one listed workflow must have a run that ended in success.
+/// least one listed workflow must have a run, and every run must be of
+/// exactly the pushed commit and have ended in success.
 fn unproven_change(detail: &Value) -> Option<String> {
     if !pushed_a_change(detail) {
         return None;
@@ -3874,22 +3875,45 @@ fn unproven_change(detail: &Value) -> Option<String> {
     if report.get("succeeded").and_then(Value::as_bool) != Some(true) {
         return Some("GitHub gave no successful verdict on the pushed change".to_string());
     }
-    let ran = report
+    let runs = report
         .get("workflows")
         .and_then(Value::as_array)
-        .is_none_or(|workflows| {
-            workflows.iter().any(|workflow| {
-                workflow.pointer("/run/conclusion").and_then(Value::as_str) == Some("success")
-            })
-        });
-    (!ran).then(|| "no build started on GitHub for the pushed change".to_string())
+        .into_iter()
+        .flatten()
+        .filter_map(|workflow| workflow.get("run").filter(|run| !run.is_null()))
+        .collect::<Vec<_>>();
+    if runs.is_empty() {
+        return Some("no build started on GitHub for the pushed change".to_string());
+    }
+    let text = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+    };
+    let pushed = text(detail.pointer("/repo_info/commit_sha"));
+    if pushed.is_empty() || runs.iter().any(|run| text(run.get("head_sha")) != pushed) {
+        return Some("the builds on GitHub were not of exactly the pushed commit".to_string());
+    }
+    runs.iter()
+        .any(|run| text(run.get("conclusion")) != "success")
+        .then(|| "a build on GitHub did not end in success".to_string())
 }
 
 /// Why a job that did not fail is not verified either.
-fn not_proven_reason(status: &str, detail: &Value, needs_change: bool) -> Option<String> {
+fn not_proven_reason(
+    status: &str,
+    detail: &Value,
+    needs_change: bool,
+    checked_here: bool,
+) -> Option<String> {
     match status {
         "completed" if needs_change && !pushed_a_change(detail) => {
             Some("the job ended without changing anything".to_string())
+        }
+        "completed" if !checked_here && !pushed_a_change(detail) => {
+            Some("the job changed nothing, and nobody checked what it looked at".to_string())
         }
         "completed" => unproven_change(detail),
         NOT_PROVEN => Some(unproven_change(detail).unwrap_or_else(|| {
@@ -3925,8 +3949,10 @@ fn needs_terminal_commit_refresh(detail: &Value) -> bool {
 }
 
 /// Refiner's own account of a job.  With `needs_change`, a job that pushed
-/// nothing has not done its work, even if it ended well.
-fn verify_refiner_result(detail: &Value, needs_change: bool) -> Value {
+/// nothing has not done its work, even if it ended well.  `checked_here` says
+/// that Conductor also runs the checks itself; otherwise a job that pushed
+/// nothing has nothing but its own word.
+fn verify_refiner_result(detail: &Value, needs_change: bool, checked_here: bool) -> Value {
     let status = refiner_effective_status(detail);
     let mut stage_failures = Vec::new();
     if let Some(stages) = detail.get("stages").and_then(Value::as_array) {
@@ -3945,7 +3971,7 @@ fn verify_refiner_result(detail: &Value, needs_change: bool) -> Value {
 
     let mut findings = Vec::new();
     collect_verification_findings(String::new(), detail, &mut findings);
-    let not_proven = not_proven_reason(&status, detail, needs_change);
+    let not_proven = not_proven_reason(&status, detail, needs_change, checked_here);
     let passed = status == "completed"
         && not_proven.is_none()
         && stage_failures.is_empty()
@@ -4016,7 +4042,6 @@ async fn run_independent_validation_with_heartbeat(
 fn merge_independent_validation(
     verification: &mut Value,
     report: &crate::validation::IndependentValidationReport,
-    require_success: bool,
 ) {
     let payload = serde_json::to_value(report).unwrap_or_else(|_| json!({}));
     let failure_reasons = failure_reasons(report);
@@ -4024,9 +4049,9 @@ fn merge_independent_validation(
         object.insert("independent_validation".to_string(), payload);
         object.insert(
             "independent_validation_enforced".to_string(),
-            json!(require_success),
+            json!(report.enforced),
         );
-        if require_success && !report.passed {
+        if report.enforced && !report.passed {
             object.insert("passed".to_string(), json!(false));
             let reasons = object
                 .entry("reasons".to_string())
@@ -4570,7 +4595,8 @@ mod tests {
     async fn spawn_mock_rollback_surface(
         successful: bool,
     ) -> (String, tokio::task::JoinHandle<()>) {
-        let report = json!({"succeeded": successful});
+        let mut report = proven_change()["github_actions"].clone();
+        report["succeeded"] = json!(successful);
         spawn_rollback_surface_with_report(successful, report).await
     }
 
@@ -4590,7 +4616,7 @@ mod tests {
                     let detail = json!({
                         "status": status,
                         "stages": [],
-                        "repo_info": {"github_actions": report}
+                        "repo_info": {"commit_sha": "abcdef1234567", "github_actions": report}
                     });
                     async move { Json(detail) }
                 }),
@@ -5394,7 +5420,8 @@ mod tests {
         assert!(!item.stage_is_validated(DeliveryStage::Integration));
 
         for (report, succeeded) in [
-            (json!({"succeeded": true}), true),
+            (proven_change()["github_actions"].clone(), true),
+            (json!({"succeeded": true}), false),
             (json!({"succeeded": true, "workflows": []}), false),
         ] {
             let (item, execution, rollback) = protected_run("failed", report).await;
@@ -5529,6 +5556,7 @@ mod tests {
                 ]
             }),
             false,
+            true,
         );
         assert_eq!(report.get("passed").and_then(Value::as_bool), Some(false));
     }
@@ -5550,7 +5578,7 @@ mod tests {
                 assert_eq!(word, status.to_ascii_lowercase());
                 assert!(!is_refiner_end_state(&word), "{status}");
                 for needs_change in [true, false] {
-                    let report = verify_refiner_result(&detail, needs_change);
+                    let report = verify_refiner_result(&detail, needs_change, true);
                     assert_eq!(report["passed"], false, "{status}");
                 }
             }
@@ -6144,7 +6172,7 @@ mod tests {
             checkout_source: None,
         };
 
-        merge_independent_validation(&mut verification, &report, true);
+        merge_independent_validation(&mut verification, &report);
 
         assert_eq!(
             verification.get("passed").and_then(Value::as_bool),
@@ -6436,7 +6464,7 @@ mod tests {
             "base_commit_sha": "1234567abcdef",
             "github_actions": {"enabled": true, "checked": true, "succeeded": true, "workflows": [
                 {"workflow_file": "ci.yml", "succeeded": true,
-                    "run": {"status": "completed", "conclusion": "success"}}
+                    "run": {"status": "completed", "conclusion": "success", "head_sha": "abcdef1234567"}}
             ]}
         })
     }
@@ -6739,7 +6767,7 @@ mod tests {
                 "repo_info": proven_change()})
         };
         for status in ["completed", "Completed"] {
-            let verification = verify_refiner_result(&ended(json!(status), 0), true);
+            let verification = verify_refiner_result(&ended(json!(status), 0), true, false);
             assert_eq!(verification["passed"], true, "{status}");
             assert_eq!(verification["not_proven"], Value::Null, "{status}");
         }
@@ -6762,7 +6790,8 @@ mod tests {
             Value::Null,
         ] {
             for needs_change in [true, false] {
-                let verification = verify_refiner_result(&ended(status.clone(), 0), needs_change);
+                let verification =
+                    verify_refiner_result(&ended(status.clone(), 0), needs_change, true);
                 assert_eq!(verification["passed"], false, "{status}");
                 assert_eq!(verification["job_status"], NOT_PROVEN, "{status}");
                 assert!(held_as_not_proven(&verification).is_some(), "{status}");
@@ -6780,10 +6809,15 @@ mod tests {
     fn a_pushed_change_needs_a_build_that_ran() {
         let skipped = json!({"workflow_file": "release.yml", "succeeded": true, "run": null,
             "reason": "workflow does not trigger on push to branch conductor/x"});
-        let ran = json!({"workflow_file": "ci.yml", "succeeded": true,
+        let run = |conclusion: &str, commit: &str| {
+            json!({"workflow_file": "ci.yml", "succeeded": conclusion == "success",
+                "run": {"status": "completed", "conclusion": conclusion, "head_sha": commit}})
+        };
+        let ran = run("success", "abcdef1");
+        let broken = run("failure", "abcdef1");
+        let other = run("success", "1234567");
+        let unnamed = json!({"workflow_file": "ci.yml", "succeeded": true,
             "run": {"status": "completed", "conclusion": "success"}});
-        let broken = json!({"workflow_file": "ci.yml", "succeeded": false,
-            "run": {"status": "completed", "conclusion": "failure"}});
         let report = |succeeded: Value, workflows: Value| {
             json!({"repo_info": {"commit_sha": "abcdef1",
                 "github_actions": {"succeeded": succeeded, "workflows": workflows}}})
@@ -6804,12 +6838,32 @@ mod tests {
             (
                 json!({"repo_info": {"github_actions": {"succeeded": true}}}),
                 true,
+                false,
+            ),
+            (
+                json!({"repo_info": {"github_actions": {"succeeded": true, "workflows": [ran]}}}),
                 true,
+                false,
+            ),
+            (
+                json!({"repo_info": {"github_actions": {"succeeded": true, "workflows": [unnamed]}}}),
+                true,
+                false,
             ),
             (report(json!(true), json!([ran])), true, true),
             (report(json!(true), json!([skipped, ran])), true, true),
             (report(json!(true), json!([skipped])), true, false),
             (report(json!(true), json!([broken])), true, false),
+            (report(json!(true), json!([ran, broken])), true, false),
+            // A verdict on another commit says nothing about this one.
+            (report(json!(true), json!([other])), true, false),
+            (report(json!(true), json!([ran, other])), true, false),
+            (report(json!(true), json!([unnamed])), true, false),
+            (
+                report(json!(true), json!([run("success", "ABCDEF1")])),
+                true,
+                true,
+            ),
             (report(json!(true), json!([])), true, false),
             (report(json!(null), json!([ran])), true, false),
             (report(json!(false), json!([ran])), true, false),
@@ -6818,16 +6872,20 @@ mod tests {
             assert_eq!(pushed_a_change(&detail), pushed, "{detail}");
             let mut completed = detail.clone();
             completed["status"] = json!("completed");
-            let verification = verify_refiner_result(&completed, true);
+            let verification = verify_refiner_result(&completed, true, true);
             assert_eq!(verification["passed"], passes, "{detail}");
             assert_eq!(
                 held_as_not_proven(&verification).is_none(),
                 passes,
                 "{detail}"
             );
-            // A later stage looks at a change that is there already.
-            let later = verify_refiner_result(&completed, false);
+            // A later stage looks at a change that is there already.  If it
+            // pushes nothing, somebody else must have checked that change.
+            let later = verify_refiner_result(&completed, false, true);
             assert_eq!(later["passed"], passes || !pushed, "{detail}");
+            let unchecked = verify_refiner_result(&completed, false, false);
+            assert_eq!(unchecked["passed"], passes, "{detail}");
+            assert_eq!(held_as_not_proven(&unchecked).is_none(), passes);
         }
     }
 
@@ -6882,8 +6940,6 @@ mod tests {
         config.integrations.refiner.base_url = Some(refiner_url);
         config.integrations.refiner.timeout_seconds = 2;
         config.execution.poll_interval_seconds = 1;
-        config.validation.enabled = false;
-        config.validation.require_success = false;
         config.delivery.auto_advance = auto_advance;
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = events.clone();
@@ -6954,9 +7010,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_later_stage_may_change_nothing_but_needs_proof_for_what_it_pushes() {
+    async fn a_later_stage_needs_proof_like_the_first_one() {
         let (item, execution, _) = run_ending_with(
-            json!({"status": "completed", "repo_info": {"commit_sha": "abcdef1234567"}}),
+            json!({"status": "completed", "repo_info": proven_change()}),
             DeliveryStage::Testing,
             None,
             true,
@@ -6965,18 +7021,24 @@ mod tests {
         assert_eq!(execution.status, ExecutionStatus::Success);
         assert!(item.stage_is_validated(DeliveryStage::Testing));
 
-        let (item, execution, _) = run_ending_with(
-            json!({"status": "completed", "repo_info": {"commit_sha": "abcdef1234567",
-                "github_actions": {"succeeded": true, "workflows": []}}}),
-            DeliveryStage::Testing,
-            None,
-            true,
-        )
-        .await;
-        assert!(execution.is_not_proven());
-        assert_eq!(item.delivery_stage, DeliveryStage::Testing);
-        assert!(!item.stage_is_validated(DeliveryStage::Testing));
-        assert!(item.stage_is_validated(DeliveryStage::Development));
+        for repo_info in [
+            // Nothing was pushed, and Conductor checked nothing itself.
+            json!({"commit_sha": "abcdef1234567"}),
+            json!({"commit_sha": "abcdef1234567",
+                "github_actions": {"succeeded": true, "workflows": []}}),
+        ] {
+            let (item, execution, _) = run_ending_with(
+                json!({"status": "completed", "repo_info": repo_info}),
+                DeliveryStage::Testing,
+                None,
+                true,
+            )
+            .await;
+            assert!(execution.is_not_proven());
+            assert_eq!(item.delivery_stage, DeliveryStage::Testing);
+            assert!(!item.stage_is_validated(DeliveryStage::Testing));
+            assert!(item.stage_is_validated(DeliveryStage::Development));
+        }
     }
 
     #[tokio::test]

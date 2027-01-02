@@ -2,7 +2,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
@@ -2646,7 +2645,7 @@ fn repo_metadata(repo_path: &Path) -> RepoMetadata {
 }
 
 fn git_output<const N: usize>(repo_path: &Path, args: [&str; N]) -> Option<String> {
-    let output = Command::new("git")
+    let output = crate::child::program("git")
         .arg("-C")
         .arg(repo_path)
         .args(args)
@@ -2666,7 +2665,7 @@ fn git_output<const N: usize>(repo_path: &Path, args: [&str; N]) -> Option<Strin
 
 fn looks_like_git_repo(path: &Path) -> bool {
     path.join(".git").exists()
-        || Command::new("git")
+        || crate::child::program("git")
             .arg("-C")
             .arg(path)
             .arg("rev-parse")

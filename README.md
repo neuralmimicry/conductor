@@ -30,7 +30,7 @@ Lifecycle placement is explicit:
 - Uses Gail's routed AI stack to perform policy-aware autonomous approval reviews for protected work items and records the decision metadata on each work item.
 - Carries rollout strategy metadata on work items and executions so release promotion stays explicit and auditable.
 - Exposes the mounted SwarmHPC Ansible workspace as a first-class `swarmhpc` deployment-automation target and includes Ansible rollout context in execution payloads for service work.
-- Runs bounded project-native verification commands after Refiner completes and records missing-toolchain cases as explicit `unavailable` validation outcomes.
+- Takes the proof of a change from GitHub's checks of exactly the same commit. With `validation.run_on_changes` it also runs bounded project-native verification commands on the change and records missing-toolchain cases as explicit `unavailable` outcomes.
 - Periodically self-tests the Conductor repository with its own project-native validation commands and queues a regression work item if that baseline breaks.
 - Exposes a work-item traceability view that joins findings, evidence, provenance, executions, and the latest validation state.
 - Stores persistent external traceability links for Jira, Confluence, builds, incidents, and rollout records against work items.
@@ -48,7 +48,7 @@ Lifecycle placement is explicit:
 - Execution selection now respects `scheduled_for`, uses DB-backed claims to avoid duplicate dispatch, and supports `dry_run` and `emergency_stop` controls.
 - AI-approved work items are automatically moved into `scheduled` status and the execution loop is triggered immediately when capacity is available.
 - Successful stage verification can auto-promote the work item to the next delivery stage.
-- Independent validation now executes discovered repository-native checks when a local repo path and suitable tooling are available.
+- By default Conductor runs no code of a job. Its own checks of a change are behind `validation.run_on_changes`; the self-test of its own source is not.
 - Deployment automation is now represented as a protected `swarmhpc` service backed by the mounted Ansible workspace, so rollout automation can be reviewed and improved through the same queue.
 - Gail capability discovery now absorbs repository-level capabilities such as the trading bridge and backtesting surfaces into the service inventory.
 - Conductor now exposes a native API surface for attaching, creating, publishing, and syncing Atlassian-linked traceability references.

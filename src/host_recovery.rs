@@ -1176,7 +1176,7 @@ pub async fn restart_ssh_evidence(
             (restart_ms + 3_600_000) / 1000
         );
         let result = async {
-            let mut child = tokio::process::Command::new("/usr/bin/ssh")
+            let mut child = crate::child::async_program("/usr/bin/ssh")
                 .args(&args)
                 .arg(command)
                 .stdin(std::process::Stdio::null())

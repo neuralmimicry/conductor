@@ -6,6 +6,7 @@ pub mod auth;
 pub mod breaker;
 pub mod challenge_analysis;
 pub mod challenges;
+pub mod child;
 pub mod config;
 pub mod dashboard;
 pub mod discovery;

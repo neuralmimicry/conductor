@@ -1,6 +1,9 @@
 //! Independent validation of a Refiner change.
 //!
-//! Conductor does not trust Refiner's own verification.  After a job it
+//! Conductor does not trust Refiner's own verification.  By default the
+//! proof of a change is GitHub's verdict on exactly the commit that Refiner
+//! reported, and nothing here runs for it.  With `validation.run_on_changes`
+//! Conductor also checks the change itself, in its own container: it
 //! checks out the exact commit Refiner reported (from the estate mount when
 //! the commit is already there, otherwise by fetching it from the repository
 //! remote) into a scratch directory under `validation.workspace_root`, runs
@@ -17,10 +20,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use tokio::{
-    process::Command,
-    time::{Duration, timeout},
-};
+use tokio::time::{Duration, timeout};
 
 use crate::{
     config::ValidationConfig, models::ServiceSnapshot, policy::project_native_verification_commands,
@@ -81,6 +81,9 @@ pub fn preview_independent_validation(
     service: Option<&ServiceSnapshot>,
     required_checks: &[String],
 ) -> IndependentValidationReport {
+    if config.enabled && !config.run_on_changes {
+        return left_to_github(required_checks);
+    }
     let repo_path = repo_path(service);
     let planned_commands = planned_commands(config, service);
 
@@ -169,6 +172,31 @@ pub fn preview_independent_validation(
     }
 }
 
+/// [`IndependentValidationReport::completeness`] of a change that Conductor
+/// does not check itself.
+pub const LEFT_TO_GITHUB: &str = "left_to_github";
+
+/// Nothing ran here, so this report neither passes nor fails a change.
+fn left_to_github(required_checks: &[String]) -> IndependentValidationReport {
+    IndependentValidationReport {
+        enabled: false,
+        enforced: false,
+        passed: false,
+        completeness: LEFT_TO_GITHUB.to_string(),
+        required_checks: required_checks.to_vec(),
+        summary:
+            "Conductor ran no check of the change; its proof is GitHub's verdict on the same commit"
+                .to_string(),
+        ..IndependentValidationReport::empty()
+    }
+}
+
+/// Cargo's build output: on Conductor's writable data volume, because the
+/// estate mount is read-only.  The self-test and the checks of a change never
+/// build on each other's files.
+const SELF_TEST_TARGET_DIR: &str = "/app/data/self-test-target";
+const CHANGE_TARGET_DIR: &str = "/app/data/validation-target";
+
 impl IndependentValidationReport {
     fn empty() -> Self {
         Self {
@@ -229,6 +257,7 @@ pub async fn run_mounted_checkout_validation(
     run_commands_in_dir(
         config,
         repo_path,
+        SELF_TEST_TARGET_DIR,
         planned_commands,
         required_checks.to_vec(),
     )
@@ -246,6 +275,9 @@ pub async fn run_independent_validation(
     change: &ProducedChange,
     github_token: Option<&str>,
 ) -> IndependentValidationReport {
+    if config.enabled && !config.run_on_changes {
+        return left_to_github(required_checks);
+    }
     let repo_path = repo_path(service);
     let planned_commands = planned_commands(config, service);
 
@@ -336,6 +368,7 @@ pub async fn run_independent_validation(
         run_commands_in_dir(
             config,
             Some(checkout.path()),
+            CHANGE_TARGET_DIR,
             planned_commands,
             required_checks.to_vec(),
         )
@@ -589,7 +622,7 @@ async fn git(
     args: &[&str],
     github_token: Option<&str>,
 ) -> Result<String, String> {
-    let mut command = Command::new("git");
+    let mut command = crate::child::async_program("git");
     command
         .kill_on_drop(true)
         .args(["-c", "safe.directory=*", "-c", "protocol.ext.allow=never"])
@@ -697,6 +730,7 @@ fn display_path(path: &Path) -> String {
 async fn run_commands_in_dir(
     config: &ValidationConfig,
     repo_path: Option<&Path>,
+    target_dir: &str,
     planned_commands: Vec<String>,
     required_checks: Vec<String>,
 ) -> IndependentValidationReport {
@@ -706,7 +740,7 @@ async fn run_commands_in_dir(
     let mut has_failure = false;
 
     for command in &planned_commands {
-        let result = run_command(config, repo_path_buf.as_deref(), command).await;
+        let result = run_command(config, repo_path_buf.as_deref(), target_dir, command).await;
         if result.status == "unavailable" {
             has_unavailable = true;
         }
@@ -763,6 +797,7 @@ async fn run_commands_in_dir(
 async fn run_command(
     config: &ValidationConfig,
     repo_path: Option<&Path>,
+    target_dir: &str,
     command: &str,
 ) -> ValidationCommandResult {
     let started = Instant::now();
@@ -781,17 +816,14 @@ async fn run_command(
         }
     };
 
-    let mut process = Command::new(&program);
+    let mut process = crate::child::async_program(&program);
     process
         .kill_on_drop(true)
         .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // Discovery mounts source repositories read-only. Keep Cargo's build
-    // output on Conductor's writable data volume instead of creating target/
-    // beside the source and turning validation into a false failure.
     if program == "cargo" {
-        process.env("CARGO_TARGET_DIR", "/app/data/validation-target");
+        process.env("CARGO_TARGET_DIR", target_dir);
     }
     if let Some(path) = repo_path {
         process.current_dir(path);
@@ -1029,6 +1061,7 @@ mod tests {
 
     fn fixture_config(workspace: &Path) -> ValidationConfig {
         ValidationConfig {
+            run_on_changes: true,
             timeout_seconds: 120,
             workspace_root: workspace.to_path_buf(),
             ..ValidationConfig::default()
@@ -1084,6 +1117,52 @@ mod tests {
             std::fs::read_to_string(fixture.mount.join("marker.txt")).unwrap(),
             "base\n"
         );
+    }
+
+    /// By default no code of a job runs in Conductor: nothing is checked out,
+    /// no command starts, and the report neither passes nor fails the change.
+    #[tokio::test]
+    async fn a_change_is_not_run_in_conductor_by_default() {
+        let fixture = fixture();
+        // Each check of this change leaves a file behind.
+        let trace = fixture.origin.with_file_name("it-ran");
+        run_git(&fixture.origin, &["checkout", "--quiet", "conductor/work"]);
+        std::fs::write(
+            fixture.origin.join("package.json"),
+            format!(
+                r#"{{"name":"fixture","scripts":{{"test":"touch {0}","lint":"touch {0}"}}}}"#,
+                trace.display()
+            ),
+        )
+        .unwrap();
+        run_git(
+            &fixture.origin,
+            &["commit", "--quiet", "-am", "leave a trace"],
+        );
+        let change = ProducedChange {
+            commit_sha: Some(run_git(&fixture.origin, &["rev-parse", "HEAD"])),
+            branch: Some("conductor/work".to_string()),
+            repo_url: Some(fixture.origin.display().to_string()),
+        };
+        let service = fixture_service(&fixture.mount);
+        let mut config = ValidationConfig {
+            workspace_root: fixture.workspace.clone(),
+            timeout_seconds: 120,
+            ..ValidationConfig::default()
+        };
+        let report = run_independent_validation(&config, Some(&service), &[], &change, None).await;
+        assert_eq!(report.completeness, LEFT_TO_GITHUB);
+        assert!(!report.passed && !report.enforced && !report.enabled);
+        assert!(report.commands.is_empty() && report.validated_commit.is_none());
+        assert!(!fixture.workspace.exists(), "something was checked out");
+        assert!(!trace.exists(), "a check of the change ran");
+
+        // Switched on by hand it does run, so the trace would have been seen.
+        if npm_available() {
+            config.run_on_changes = true;
+            run_independent_validation(&config, Some(&service), &[], &change, None).await;
+            assert!(trace.exists());
+        }
     }
 
     #[tokio::test]
@@ -1318,6 +1397,7 @@ mod tests {
         let report = run_commands_in_dir(
             &config,
             Some(repo.path()),
+            CHANGE_TARGET_DIR,
             vec!["true".to_string(), "false".to_string()],
             vec!["true".to_string(), "false".to_string()],
         )
@@ -1339,6 +1419,7 @@ mod tests {
                 ..ValidationConfig::default()
             },
             Some(repo.path()),
+            CHANGE_TARGET_DIR,
             vec!["definitely-not-a-real-validation-tool".to_string()],
             vec![],
         )
@@ -1384,8 +1465,14 @@ mod tests {
             updated_at: crate::models::now_utc(),
         };
 
-        let report =
-            preview_independent_validation(&ValidationConfig::default(), Some(&service), &[]);
+        // By default no check of a change runs here, so none is planned.
+        let mut config = ValidationConfig::default();
+        let report = preview_independent_validation(&config, Some(&service), &[]);
+        assert_eq!(report.completeness, LEFT_TO_GITHUB);
+        assert!(report.commands.is_empty() && report.planned_commands.is_empty());
+
+        config.run_on_changes = true;
+        let report = preview_independent_validation(&config, Some(&service), &[]);
         assert_eq!(report.completeness, "planned");
         assert!(!report.commands.is_empty());
         assert!(
