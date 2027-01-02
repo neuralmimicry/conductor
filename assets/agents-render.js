@@ -408,7 +408,7 @@
       else if (!running || step.started > running.started) running = step;
     }
     const silent = now - seconds(agent.last_at);
-    if (agent.state === 'unknown') return { active: false, text: 'nothing shown yet' };
+    if (agent.state === 'unknown') return { active: false, text: 'nothing new yet' };
     if (agent.state === 'working') {
       if (running) return { active: true, text: running.what };
       if (silent <= silenceLimit(known)) return { active: true, text: WAITING };

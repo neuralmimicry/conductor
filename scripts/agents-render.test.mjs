@@ -314,7 +314,7 @@ test('what the events do not say is not guessed in a replay', () => {
     events: [event('model.finished', 'a', NOW - 5), event('agent.status', 'b', NOW - 10, { agent_state: 'idle' })],
   })));
   const then = Agents.asOf(known, NOW - 300, { speed: 2, cast: Agents.listAgents(known) });
-  for (const one of Agents.listAgents(then)) assert.equal(Agents.present(then, one, NOW - 300).text, 'nothing shown yet');
+  for (const one of Agents.listAgents(then)) assert.equal(Agents.present(then, one, NOW - 300).text, 'nothing new yet');
   assert.equal(Agents.present(then, Agents.listAgents(then)[0], NOW - 300).active, false);
 });
 
@@ -331,8 +331,8 @@ test('a call from before the time shown says nothing about an agent that went on
   };
   const job = started('background_job', 4000);
   const lost = started('Bash', 4000);
-  assert.deepEqual(text([job, reply], 400), [900, 'nothing shown yet'], 'the job runs, and what its agent did since is not in the time shown');
-  assert.deepEqual(text([lost, reply], 400), [900, 'nothing shown yet'], 'so it is when the end of a command was never reported');
+  assert.deepEqual(text([job, reply], 400), [900, 'nothing new yet'], 'the job runs, and what its agent did since is not in the time shown');
+  assert.deepEqual(text([lost, reply], 400), [900, 'nothing new yet'], 'so it is when the end of a command was never reported');
   assert.deepEqual(text([ended], 400), [900, 'runs a command'], 'but for a command the agent waits');
   assert.deepEqual(text([job, reply], 290), [900, 'waits for the model'], 'from its first step on it is known again');
   assert.deepEqual(text([started('background_job', 800), reply], 400), [800, 'no news for 6 min'], 'a job that began in the time shown is a sign of life');
