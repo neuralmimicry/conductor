@@ -265,13 +265,18 @@
    * The part of the run that can be shown again: from the first recorded
    * step in the time shown to now or to the end of the run.  It is played
    * in at most `length` seconds and always a whole number of times faster,
-   * so that the speed on the page is exact.  Its cast are the agents that
-   * are shown from start to end.  Null: nothing to show.
+   * so that the speed on the page is exact.  When older steps are left out,
+   * it starts with the first one that has ended: a call without an end can
+   * be much older than the rest.  Its cast are the agents that are shown
+   * from start to end.  Null: nothing to show.
    */
   function replayOf(state, known, now, length) {
     const to = known?.run.ended_at ? Math.min(now, seconds(known.run.ended_at)) : now;
     let first = Infinity;
-    for (const step of [...(known?.steps.values() || []), ...(known?.messages.values() || [])]) first = Math.min(first, step.started ?? step.at);
+    for (const step of [...(known?.steps.values() || []), ...(known?.messages.values() || [])]) {
+      if (!known.truncated) first = Math.min(first, step.started ?? step.at);
+      else if (step.at !== null && !step.lost) first = Math.min(first, step.at);
+    }
     const from = Math.max(first, state.seconds === null ? -Infinity : now - state.seconds);
     if (!(to - from >= 1)) return null;
     const speed = Math.ceil((to - from) / length);
@@ -284,7 +289,8 @@
    * what had been recorded and what was running.  What the recorded events
    * do not say is left out, not guessed: an agent that worked without an
    * event in the time shown has no state yet, and the score belongs to the
-   * live view.
+   * live view.  A call from before that time tells of its agent only while
+   * the agent waits for it: otherwise it has gone on since, unseen.
    * `replay` is what `replayOf` has returned.
    */
   function asOf(known, moment, replay) {
@@ -299,7 +305,9 @@
       if (step.at !== null && step.at <= moment) steps.set(key, step);
       else if (step.tool && step.started !== null && step.started <= moment) steps.set(key, { ...step, at: null, outcome: null });
       else continue;
-      heard(step.agent, steps.get(key).at ?? step.started, 'working');
+      const shown = steps.get(key);
+      const waitsForIt = shown.at === null && shown.tool !== JOB;
+      if (waitsForIt || !((shown.at ?? shown.started) < replay.from)) heard(shown.agent, shown.at ?? shown.started, 'working');
     }
     for (const [key, message] of known.messages) {
       if (message.at > moment) continue;
@@ -400,7 +408,7 @@
       else if (!running || step.started > running.started) running = step;
     }
     const silent = now - seconds(agent.last_at);
-    if (agent.state === 'unknown') return { active: false, text: 'nothing recorded yet' };
+    if (agent.state === 'unknown') return { active: false, text: 'nothing shown yet' };
     if (agent.state === 'working') {
       if (running) return { active: true, text: running.what };
       if (silent <= silenceLimit(known)) return { active: true, text: WAITING };
