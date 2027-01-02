@@ -220,6 +220,8 @@ How a Refiner job counts:
 | `not_proven`; `completed` although no build of exactly the pushed commit ran, or GitHub gave no successful verdict; `completed` without a change, in the development stage always and in later stages while Conductor's own checks are off; an ended job in any state that Conductor does not know | `blocked`, `verification.not_proven` holds the reason | on hold, approval used up, stage not validated, no retry, no rollback |
 | `queued`, `running`, `paused` | goes on | the job has not ended, also when it has an end time or an exit code |
 
+Conductor gives up on a job that shows no progress for longer than any finished run of the same repository and workflow took (until there is one: `execution.job_timeout_seconds`). Refiner shows nothing while it waits for the builds of a pushed change. So at that limit Conductor asks GitHub whether a run of exactly that commit has not ended yet, and goes on if so. If none runs, or GitHub gives no answer, Refiner has the same time once more before the execution ends as timed out. GitHub is asked with `discovery.github.token`; a private repository needs `actions: read`.
+
 An item that is held for lack of proof is not approved by automatic execution or by the AI review, because another run would end the same way. Look at the branch first. Then approve the item to run it again, or set its state yourself.
 
 Refiner reports `not_proven` with an end time and an exit code other than 0, so that an older Conductor reads a failure and never a verified change. `repo_info.github_actions.succeeded` is then empty. `repo_info.base_commit_sha` is set only when a change was pushed.

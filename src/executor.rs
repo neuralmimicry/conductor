@@ -15,7 +15,7 @@ use crate::{
     config::ConductorConfig,
     integrations::{
         GitHubActionsEvidence, build_http_client, fetch_latest_github_actions_evidence,
-        github_repository_coordinate, probe_service,
+        github_builds_unfinished, github_repository_coordinate, probe_service,
     },
     models::{
         ConductorEvent, DeliveryStage, ExecutionStatus, PolicyVerdict, RepositorySnapshot,
@@ -3424,7 +3424,8 @@ async fn poll_refiner_job(
     // Follow the job for as long as it makes progress.  Only a job that has
     // shown no progress for longer than any finished Refiner run for the
     // same repository and workflow took in total is abandoned.  Queue time
-    // in Refiner and a CI run still in progress are not a hang.
+    // in Refiner and a CI run still in progress are not a hang.  Refiner says
+    // nothing while it waits for the builds, so GitHub is asked at the limit.
     let limit = follow_limit(repository, config, execution).await;
     let quiet_limit = Duration::from_secs(limit.seconds);
     tracing::debug!(
@@ -3436,6 +3437,9 @@ async fn poll_refiner_job(
     );
     let mut last_progress = tokio::time::Instant::now();
     let mut last_signature: Option<String> = None;
+    // The builds may have ended just before GitHub is asked: Refiner then gets
+    // the same time once more to say so.
+    let mut asked_in_vain = false;
     let poll_interval = Duration::from_secs(config.execution.poll_interval_seconds.max(1));
     // Refiner may accept a job immediately but leave it queued while its
     // workers are busy. Keep the durable execution lease alive even when a
@@ -3531,10 +3535,10 @@ async fn poll_refiner_job(
             }
         };
         let signature = refiner_progress_signature(&detail);
-        if refiner_ci_in_progress(&detail) || last_signature.as_deref() != Some(signature.as_str())
-        {
+        if last_signature.as_deref() != Some(signature.as_str()) {
             last_progress = tokio::time::Instant::now();
             last_signature = Some(signature);
+            asked_in_vain = false;
         }
         execution.latest_payload = detail.clone();
         let status = refiner_effective_status(&detail);
@@ -3617,6 +3621,15 @@ async fn poll_refiner_job(
                 return Ok(refreshed);
             }
             return Ok(detail);
+        }
+        if last_progress.elapsed() >= quiet_limit && refiner_ci_in_progress(&detail) {
+            if builds_still_run(client, config, execution, &detail).await {
+                last_progress = tokio::time::Instant::now();
+                asked_in_vain = false;
+            } else if !asked_in_vain {
+                last_progress = tokio::time::Instant::now();
+                asked_in_vain = true;
+            }
         }
         if last_progress.elapsed() >= quiet_limit {
             return Err(anyhow!(
@@ -3754,6 +3767,51 @@ fn refiner_progress_signature(detail: &Value) -> String {
         "commit": detail.pointer("/repo_info/commit_sha"),
     })
     .to_string()
+}
+
+/// Whether GitHub still builds the change that a job pushed.  Without an answer
+/// from GitHub nothing shows that it does.
+async fn builds_still_run(
+    client: &Client,
+    config: &ConductorConfig,
+    execution: &WorkExecution,
+    detail: &Value,
+) -> bool {
+    let field = |key: &str| {
+        detail
+            .pointer(&format!("/repo_info/{key}"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    // The branch is pushed to the fork, where there is one.
+    let named = field("fork_org")
+        .or_else(|| field("owner"))
+        .zip(field("fork_repo").or_else(|| field("repo")));
+    let coordinate = named.or_else(|| {
+        execution
+            .request_payload
+            .get("repo_url")
+            .and_then(Value::as_str)
+            .and_then(github_repository_coordinate)
+    });
+    let (Some((owner, repository)), Some(commit)) = (coordinate, field("commit_sha")) else {
+        return false;
+    };
+    match github_builds_unfinished(client, config, &owner, &repository, &commit).await {
+        Ok(unfinished) => unfinished,
+        Err(error) => {
+            tracing::warn!(
+                target: "conductor::refiner",
+                owner,
+                repository,
+                error = ?error,
+                "GitHub did not say whether the builds of a pushed change still run"
+            );
+            false
+        }
+    }
 }
 
 /// True while Refiner has pushed the change and is waiting for its CI
@@ -5868,6 +5926,7 @@ mod tests {
         let mut config = ConductorConfig::default();
         config.integrations.refiner.base_url = Some(base_url.clone());
         config.integrations.refiner.timeout_seconds = 5;
+        config.discovery.github.api_base_url = base_url.clone();
         config.execution.poll_interval_seconds = 1;
         config.execution.job_timeout_seconds = 30;
         let repository = Arc::new(MemoryRepository::new());
@@ -5944,6 +6003,85 @@ mod tests {
         assert!(message.contains("timed out: no progress"), "{message}");
         assert!(message.contains("measured"), "{message}");
         server.abort();
+    }
+
+    /// Follows a job that pushed a change and waits for its builds.  GitHub
+    /// gives one answer after the other, then the last one again.  The job
+    /// ends after so many questions to GitHub.
+    async fn follow_waiting_job(
+        github: &'static [&'static str],
+        ends_after: usize,
+    ) -> (Result<Value>, usize) {
+        const COMMIT: &str = "abcdef1234567890abcdef1234567890abcdef12";
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (questions, count) = (Arc::clone(&asked), Arc::clone(&asked));
+        let app = Router::new()
+            .route(
+                "/api/jobs/{job_id}",
+                get(move || {
+                    let ended = questions.load(Ordering::SeqCst) >= ends_after;
+                    async move {
+                        Json(json!({
+                            "status": if ended { "completed" } else { "running" },
+                            "finished_at": "01/01/2027 12:00:00",
+                            "exit_code": 0,
+                            "repo_info": {"owner": "someone", "repo": "conductor",
+                                "fork_org": "neuralmimicry", "commit_sha": COMMIT},
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/repos/neuralmimicry/conductor/actions/runs",
+                get(move |uri: axum::http::Uri| {
+                    let question = count.fetch_add(1, Ordering::SeqCst);
+                    let answer = github[question.min(github.len() - 1)];
+                    let exact = uri
+                        .query()
+                        .is_some_and(|query| query.contains(&format!("head_sha={COMMIT}")));
+                    async move {
+                        if answer == "error" || !exact {
+                            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                        }
+                        Ok(Json(json!({"workflow_runs": [
+                            {"id": 1, "status": "completed"}, {"id": 2, "status": answer}]})))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+        let followed =
+            tokio::time::timeout(Duration::from_secs(120), poll_with_history(base_url, 2))
+                .await
+                .expect("no job is followed for ever");
+        server.abort();
+        (followed, asked.load(Ordering::SeqCst))
+    }
+
+    /// Refiner says nothing while it waits for the builds of a pushed change,
+    /// and nothing either if it hangs.  GitHub knows which one it is.
+    #[tokio::test]
+    async fn a_silent_wait_lasts_as_long_as_github_builds() {
+        let (long, just_ended, hangs, no_answer) = tokio::join!(
+            follow_waiting_job(&["in_progress"], 3),
+            follow_waiting_job(&["completed"], 1),
+            follow_waiting_job(&["completed", "queued", "completed"], usize::MAX),
+            follow_waiting_job(&["error"], usize::MAX),
+        );
+        for (followed, name) in [(long, "a long build"), (just_ended, "ended a moment ago")] {
+            assert_eq!(followed.0.expect(name)["status"], "completed", "{name}");
+        }
+        for (followed, questions, name) in
+            [(hangs, 4, "Refiner hangs"), (no_answer, 2, "no answer")]
+        {
+            let message = format!("{:#}", followed.0.expect_err(name));
+            assert!(
+                message.contains("timed out: no progress"),
+                "{name}: {message}"
+            );
+            assert_eq!(followed.1, questions, "{name}");
+        }
     }
 
     #[tokio::test]
@@ -6112,27 +6250,36 @@ mod tests {
         request.abort();
     }
 
+    /// Refiner can push the work of a job that it has already called failed.
+    /// Before it says so, the job is followed anyway and nothing is read again.
     #[test]
     fn failed_terminal_job_refreshes_when_commit_metadata_is_late() {
-        let detail = json!({
-            "status": "running",
-            "finished_at": "01/09/2026 13:26:24",
-            "exit_code": 2,
-            "repo_info": {"branch": "conductor/change"},
-        });
+        let detail = |status: &str, repo_info: Value| {
+            json!({
+                "status": status,
+                "finished_at": "01/09/2026 13:26:24",
+                "exit_code": 2,
+                "repo_info": repo_info,
+            })
+        };
+        let no_commit = json!({"branch": "conductor/change"});
+        let commit = json!({"commit_sha": "abcdef1234567"});
 
-        assert!(needs_terminal_commit_refresh(&detail));
-        assert!(!needs_terminal_commit_refresh(&json!({
-            "status": "running",
-            "finished_at": "01/09/2026 13:26:24",
-            "exit_code": 2,
-            "repo_info": {"commit_sha": "abcdef1234567"},
-        })));
+        assert!(needs_terminal_commit_refresh(&detail(
+            "failed",
+            no_commit.clone()
+        )));
+        assert!(!needs_terminal_commit_refresh(&detail(
+            "running", no_commit
+        )));
+        assert!(!needs_terminal_commit_refresh(&detail("failed", commit)));
     }
 
+    /// Refiner notes the end and the exit code of its solver, then commits,
+    /// pushes and waits for the builds, and only then sets the state.
     #[test]
-    fn finished_refiner_metadata_without_failures_is_completed() {
-        let detail = json!({
+    fn finished_refiner_metadata_without_failures_is_completed_once_refiner_says_so() {
+        let mut detail = json!({
             "status": "running",
             "progress": 100,
             "finished_at": "01/09/2026 13:26:24",
@@ -6140,6 +6287,8 @@ mod tests {
             "stages": [{"name": "execute", "status": "completed"}]
         });
 
+        assert_eq!(refiner_effective_status(&detail), "running");
+        detail["status"] = json!("completed");
         assert_eq!(refiner_effective_status(&detail), "completed");
     }
 

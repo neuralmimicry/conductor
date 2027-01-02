@@ -139,6 +139,43 @@ pub fn github_repository_coordinate(url: &str) -> Option<(String, String)> {
     Some((owner.to_string(), repository.to_string()))
 }
 
+/// Whether GitHub has a workflow run of exactly this commit that has not ended.
+pub async fn github_builds_unfinished(
+    client: &Client,
+    config: &ConductorConfig,
+    owner: &str,
+    repository: &str,
+    commit_sha: &str,
+) -> Result<bool> {
+    let base_url = config.discovery.github.api_base_url.trim_end_matches('/');
+    let mut request = client
+        .get(format!(
+            "{base_url}/repos/{owner}/{repository}/actions/runs"
+        ))
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "neuralmimicry-conductor")
+        .query(&[("head_sha", commit_sha), ("per_page", "100")]);
+    if let Some(token) = config
+        .discovery
+        .github
+        .token
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        request = request.bearer_auth(token);
+    }
+    let runs = request
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<GitHubWorkflowRunsResponse>()
+        .await?
+        .workflow_runs;
+    Ok(runs
+        .iter()
+        .any(|run| run.status.as_deref() != Some("completed")))
+}
+
 pub async fn fetch_latest_github_actions_evidence(
     client: &Client,
     config: &ConductorConfig,
